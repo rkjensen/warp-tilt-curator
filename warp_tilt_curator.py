@@ -21,7 +21,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.5.0'
+APP = 'Warp Tilt Curator v1.5.1'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -677,7 +677,7 @@ class Series:
     def angle_path(self):
         return self.stack.with_suffix('.rawtlt')
 
-    def load(self):
+    def load(self, start_at_zero=False):
         if self.stack is None:
             raise ReviewError(self.problem)
         doc = Tomostar.read(self.path)
@@ -697,8 +697,8 @@ class Series:
         self.from_backup = from_backup
         self.stack_sig, self.angle_sig = stsig, asig
         self.rejected = set()
-        self.index = (initial_slice(angles, mapping, self.present) if self.index < 0
-                      else min(self.index, len(mapping) - 1))
+        self.index = ((initial_slice(angles, mapping, self.present) if start_at_zero else 0)
+                      if self.index < 0 else min(self.index, len(mapping) - 1))
 
     def validate(self):
         if self.doc is None or self.stack is None:
@@ -854,6 +854,7 @@ class App:
         self.preloader = Preloader()
         self.cached_frames = {}
         self.preload_enabled = tk.BooleanVar(value=True)
+        self.start_at_zero = tk.BooleanVar(value=False)
         self.reviewed_var = tk.BooleanVar(value=False)
         self.loaded_folders = None
         self.current = None
@@ -895,7 +896,7 @@ class App:
         self.qc_cache = OrderedDict()
         self.qc_target = None
         self.build()
-        for var in (self.clip, self.invert, self.preload_enabled):
+        for var in (self.clip, self.invert, self.preload_enabled, self.start_at_zero):
             var.trace_add('write', lambda *_: self.schedule_session())
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         if tomostar and tiltstack:
@@ -940,6 +941,9 @@ class App:
         self.review_check.pack(anchor='w', pady=(3, 0))
         ttk.Checkbutton(left, text='Preload next series', variable=self.preload_enabled,
                         command=self.schedule_preload).pack(anchor='w', pady=(3, 0))
+        self.zero_check = ttk.Checkbutton(left, text='Start near 0°', variable=self.start_at_zero,
+                                          command=self.schedule_preload)
+        self.zero_check.pack(anchor='w', pady=(3, 0))
         self.undo_button = ttk.Button(left, text='Undo deletion (Ctrl+Z)', command=self.undo)
         self.undo_button.pack(fill='x', pady=3)
         self.undo_button.state(['disabled'])
@@ -1066,7 +1070,8 @@ class App:
                     'fingerprint': session_fingerprint(s), 'pending': sorted(s.rejected or ())}
         return {'version': 1, 'current': self.current.path.name if self.current else None,
                 'clip': self.clip.get(), 'invert': self.invert.get(),
-                'preload': self.preload_enabled.get(), 'filter': self.filter_var.get(),
+                'preload': self.preload_enabled.get(), 'start_at_zero': self.start_at_zero.get(),
+                'filter': self.filter_var.get(),
                 'records': records, 'stale': dict(self.session_stale)}
 
     def cancel_session_callbacks(self):
@@ -1128,6 +1133,7 @@ class App:
             self.clip.set(min(10., max(0., clip)))
         self.invert.set(bool(data.get('invert', False)))
         self.preload_enabled.set(bool(data.get('preload', True)))
+        self.start_at_zero.set(bool(data.get('start_at_zero', False)))
         filter_name = data.get('filter', 'All')
         self.filter_var.set(filter_name if filter_name in ('All', 'Unreviewed', 'Reviewed', 'Pending', 'Blocked') else 'All')
         current_name = data.get('current')
@@ -1147,7 +1153,7 @@ class App:
             try:
                 if s is None:
                     raise ReviewError('Series is no longer active.')
-                s.load()
+                s.load(start_at_zero=self.start_at_zero.get())
                 if session_fingerprint(s) != rec.get('fingerprint'):
                     raise ReviewError('Metadata or stack changed.')
                 movies = set(pending)
@@ -1378,7 +1384,7 @@ class App:
         self.lock.set(False)
         try:
             if s.doc is None:
-                s.load()
+                s.load(start_at_zero=self.start_at_zero.get())
             else:
                 s.validate()
             rec = getattr(s, 'session_record', None)
@@ -1453,7 +1459,8 @@ class App:
             i = next((i for i in self.visible_indices() if i > current_i and self.series[i].stack), None)
             if i is not None:
                 s = self.series[i]
-                target = (s.stack, s.index)
+                start = s.index if s.index >= 0 else (-1 if self.start_at_zero.get() else 0)
+                target = (s.stack, start)
         if target != self._preload_key:
             self._preload_key = target
             self.preloader.request(*target) if target else self.preloader.request()

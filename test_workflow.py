@@ -35,7 +35,7 @@ class AnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             star, stack, _ = fixture(Path(d), angles=(-6., -3., .01, 3., 6.))
             s, = discover(star.parent, stack.parent.parent)
-            s.load()
+            s.load(start_at_zero=True)
             self.assertEqual(s.index, 2)
             s.rejected.add(s.mapping[2].movie)
             kept, gap, unrepresented = angular_summary(s)
@@ -51,7 +51,7 @@ class AnalysisTests(unittest.TestCase):
             s.rejected.add(s.mapping[2].movie)
             s.save()
             s, = discover(star.parent, stack.parent.parent)
-            s.load()
+            s.load(start_at_zero=True)
             self.assertIn(s.index, (1,3))
             self.assertEqual(s.state(s.index), 'Keep')
 
@@ -158,9 +158,37 @@ class WorkflowTests(unittest.TestCase):
             time.sleep(.015)
         return False
 
+    def test_optional_zero_start_and_preloading(self):
+        app = self.app
+        self.assertFalse(app.start_at_zero.get())
+        self.assertEqual(app.current.index, 0)
+        app.preload_enabled.set(True)
+        with patch.object(app.preloader, 'request') as request:
+            app.schedule_preload()
+            request.assert_called_with(app.series[1].stack, 0)
+            app.zero_check.invoke()
+            request.assert_called_with(app.series[1].stack, -1)
+        app.preload_enabled.set(False)
+        self.assertTrue(app.start_at_zero.get())
+        self.assertEqual(app.current.index, 0)  # no jump on toggle
+        app.step_series(1)
+        self.assertEqual(app.current.index, 2)
+        app.show(3)
+        app.zero_check.invoke()
+        app.step_series(1)
+        self.assertEqual(app.current.index, 0)
+        app.step_series(-1)
+        self.assertEqual(app.current.index, 3)  # preserve previous selection
+        app.zero_check.invoke()
+        self.assertTrue(app.flush_session())
+        self.dispose()
+        self.launch()
+        self.assertTrue(self.app.start_at_zero.get())
+        self.assertEqual(self.app.current.index, 3)
+
     def test_review_shortcut_and_filter(self):
         app = self.app
-        self.assertEqual(app.current.index, 2)
+        self.assertEqual(app.current.index, 0)
         app.filter_var.set('Unreviewed')
         app.filter_changed()
         self.root.focus_force()
