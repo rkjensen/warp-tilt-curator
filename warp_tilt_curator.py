@@ -19,11 +19,11 @@ from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.3'
+APP = 'Warp Tilt Curator v1.3.1'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
-TOL = 0.006  # Warp writes rawtlt to two decimal places (plus float32 rounding).
+TOL = 0.02  # Absolute angle tolerance (degrees) for rawtlt/tomoSTAR differences.
 
 
 class ReviewError(Exception):
@@ -166,7 +166,7 @@ def match_rows(rows, angles):
         out = []
         for angle in values:
             for i in it:
-                if abs(rows[i].angle - angle) <= TOL:
+                if abs(rows[i].angle - angle) <= TOL + 1e-9:
                     out.append(i)
                     break
             else:
