@@ -19,7 +19,7 @@ from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.3.4'
+APP = 'Warp Tilt Curator v1.4.0'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -580,8 +580,48 @@ def pixels(image, width, height, clip=1., invert=False, fixed=None):
     return f'P5\n{width} {height}\n255\n'.encode() + arr.tobytes()
 
 
+def configure_appearance(root, classic=False):
+    """Set native Tk styles once; no custom drawing or runtime theme work."""
+    style = ttk.Style(root)
+    style.configure('Treeview', rowheight=25)
+    style.configure('Title.TLabel', font=('TkDefaultFont', 15, 'bold'))
+    if classic or 'clam' not in style.theme_names():
+        return
+    style.theme_use('clam')
+    bg, surface, ink, muted = '#f1f5f9', '#ffffff', '#182638', '#526477'
+    border, accent = '#cbd5e1', '#245b93'
+    root.configure(background=bg)
+    style.configure('.', background=bg, foreground=ink, bordercolor=border,
+                    lightcolor=surface, darkcolor=border, troughcolor='#e2e8f0')
+    style.configure('Title.TLabel', font=('TkDefaultFont', 15, 'bold'), foreground=ink)
+    style.configure('Section.TLabel', font=('TkDefaultFont', 10, 'bold'), foreground=ink)
+    style.configure('Muted.TLabel', foreground=muted)
+    style.configure('TButton', background=surface, padding=(7, 4), relief='flat', borderwidth=1)
+    style.map('TButton', background=[('disabled', bg), ('pressed', '#dbe6f2'), ('active', '#e6eef7')],
+              foreground=[('disabled', '#8391a1')], bordercolor=[('focus', accent)])
+    style.configure('Accent.TButton', background=accent, foreground='white', bordercolor=accent)
+    style.map('Accent.TButton', background=[('disabled', '#dbe4ed'), ('pressed', '#19436d'), ('active', '#326da7')],
+              foreground=[('disabled', muted), ('!disabled', 'white')])
+    style.configure('Reject.TButton', foreground='#a12638')
+    style.configure('Keep.TButton', foreground='#176747')
+    style.configure('TEntry', fieldbackground=surface, padding=(5, 3), insertcolor=ink)
+    style.map('TEntry', bordercolor=[('focus', accent)])
+    style.configure('TCheckbutton', padding=(0, 1))
+    style.configure('Treeview', background=surface, fieldbackground=surface,
+                    foreground=ink, rowheight=25, borderwidth=1, relief='flat')
+    style.map('Treeview', background=[('selected', '#dceafa')],
+              foreground=[('selected', '#183e66')])
+    style.configure('Treeview.Heading', background='#e2e8f0', foreground=ink,
+                    font=('TkDefaultFont', 9, 'bold'), padding=(5, 4), relief='flat')
+    style.map('Treeview.Heading', background=[('active', '#d7e2ee')])
+    style.configure('Vertical.TScrollbar', arrowsize=11, background='#cbd5e1',
+                    troughcolor='#e8eef5', borderwidth=0)
+    style.configure('Horizontal.TScale', background=surface, troughcolor='#dce6f0')
+    style.configure('Sash', sashthickness=5, background='#d5dee9')
+
+
 class App:
-    def __init__(self, root, tomostar='', tiltstack=''):
+    def __init__(self, root, tomostar='', tiltstack='', classic=False):
         self.root = root
         self.root.title(APP)
         self.root.geometry('1250x820')
@@ -616,24 +656,26 @@ class App:
         self.info = tk.StringVar(value='No series loaded')
         self.details = tk.StringVar(value='')
         self.summary = tk.StringVar(value='')
+        self.classic = classic
         self.build()
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         if tomostar and tiltstack:
             self.root.after(100, self.load_folders)
 
     def build(self):
-        style = ttk.Style(self.root)
-        style.configure('Treeview', rowheight=25)
-        style.configure('Title.TLabel', font=('TkDefaultFont', 15, 'bold'))
+        configure_appearance(self.root, self.classic)
+        section = 'TLabel' if self.classic else 'Section.TLabel'
+        muted = 'TLabel' if self.classic else 'Muted.TLabel'
+        accent = 'TButton' if self.classic else 'Accent.TButton'
         top = ttk.Frame(self.root, padding=(12, 8))
         top.pack(fill='x')
         ttk.Label(top, text=APP, style='Title.TLabel').grid(row=0, column=0, sticky='w', columnspan=3, pady=(0, 7))
-        ttk.Label(top, textvariable=self.summary).grid(row=0, column=3, sticky='e')
+        ttk.Label(top, textvariable=self.summary, style=muted).grid(row=0, column=3, sticky='e')
         for row, name, var in [(1, 'TomoSTAR folder', self.stars), (2, 'Tiltstack folder', self.stacks)]:
             ttk.Label(top, text=name).grid(row=row, column=0, sticky='w', padx=(0, 8), pady=2)
             ttk.Entry(top, textvariable=var).grid(row=row, column=1, columnspan=2, sticky='ew', pady=2)
             ttk.Button(top, text='Browse…', command=lambda v=var: self.choose(v)).grid(row=row, column=3, sticky='ew', padx=(6, 0), pady=2)
-        ttk.Button(top, text='Load / reload folders', command=self.load_folders).grid(row=1, column=4, rowspan=2, sticky='ns', padx=(8, 0))
+        ttk.Button(top, text='Load / reload folders', command=self.load_folders, style=accent).grid(row=1, column=4, rowspan=2, sticky='ns', padx=(8, 0))
         top.columnconfigure(2, weight=1)
         body = ttk.Panedwindow(self.root, orient='horizontal')
         body.pack(fill='both', expand=True, padx=12, pady=(0, 6))
@@ -643,11 +685,11 @@ class App:
         body.add(left, weight=1)
         body.add(middle, weight=5)
         body.add(right, weight=2)
-        ttk.Label(left, text='Tilt series').pack(anchor='w', pady=(0, 5))
+        ttk.Label(left, text='Tilt series', style=section).pack(anchor='w', pady=(0, 5))
         self.series_tree = self.tree(left, ('state',), ('Status',), (95,), name='Name', name_width=150)
         self.series_tree.bind('<<TreeviewSelect>>', self.select_series)
         self.series_tree.bind('<Button-3>', self.delete_series)
-        ttk.Label(left, text='Right-click a series to delete it.').pack(anchor='w', pady=(3, 0))
+        ttk.Label(left, text='Right-click a series to delete it.', style=muted).pack(anchor='w', pady=(3, 0))
         ttk.Checkbutton(left, text='Skip deletion confirmation',
                         variable=self.skip_delete_confirmation).pack(anchor='w', pady=(3, 0))
         self.review_check = ttk.Checkbutton(left, text='Reviewed', variable=self.reviewed_var,
@@ -664,7 +706,7 @@ class App:
         ttk.Button(row, text='Next', command=lambda: self.step_series(1)).pack(side='left', expand=True, fill='x', padx=(4, 0))
         ttk.Button(left, text='Restore backup…', command=self.restore).pack(fill='x', pady=3)
         ttk.Button(left, text='Restore deleted series…', command=self.restore_deleted).pack(fill='x', pady=3)
-        ttk.Label(middle, textvariable=self.info, wraplength=600).pack(anchor='w', pady=(0, 5))
+        ttk.Label(middle, textvariable=self.info, style=section, wraplength=600).pack(anchor='w', pady=(0, 5))
         self.canvas = tk.Canvas(middle, bg='#14171c', highlightthickness=2, highlightbackground='#505761')
         self.canvas.pack(fill='both', expand=True)
         self.canvas.bind('<Configure>', lambda e: self.schedule_render())
@@ -684,12 +726,12 @@ class App:
         ttk.Checkbutton(controls, text='Invert', variable=self.invert, command=self.invert_changed).pack(side='left', padx=4)
         ttk.Checkbutton(controls, text='Lock range', variable=self.lock, command=self.lock_changed).pack(side='left')
         ttk.Button(controls, text='Montage', command=self.open_montage).pack(side='right')
-        ttk.Label(middle, textvariable=self.details, wraplength=700).pack(anchor='w', pady=(0, 4))
+        ttk.Label(middle, textvariable=self.details, style=muted, wraplength=700).pack(anchor='w', pady=(0, 4))
         nav = ttk.Frame(middle)
         nav.pack(fill='x', pady=(0, 4))
         for txt, fn in [('◀ Previous tilt', lambda: self.step(-1)), ('Reject [D]', lambda: self.mark(True, True)), ('Keep [K]', lambda: self.mark(False, True)), ('Next tilt ▶', lambda: self.step(1))]:
-            ttk.Button(nav, text=txt, command=fn).pack(side='left', fill='x', expand=True, padx=2)
-        ttk.Label(right, text='Stack slices').pack(anchor='w', pady=(0, 5))
+            ttk.Button(nav, text=txt, command=fn, style=('TButton' if self.classic else {'Reject [D]': 'Reject.TButton', 'Keep [K]': 'Keep.TButton'}.get(txt, 'TButton'))).pack(side='left', fill='x', expand=True, padx=2)
+        ttk.Label(right, text='Stack slices', style=section).pack(anchor='w', pady=(0, 5))
         self.tilt_tree = self.tree(right, ('angle', 'state', 'dose'), ('Angle °', 'State', 'Dose'), (65, 75, 58), name='Slice', name_width=45)
         self.tilt_tree.bind('<<TreeviewSelect>>', self.select_tilt)
         self.tilt_tree.bind('<Double-Button-1>', lambda e: self.toggle())
@@ -700,11 +742,11 @@ class App:
         ttk.Button(right, text='Save current + next', command=self.save_next).pack(fill='x', pady=3)
         ttk.Button(right, text='Save current (Ctrl+S)', command=lambda: self.save(False)).pack(fill='x', pady=3)
         ttk.Button(right, text='Save all pending', command=lambda: self.save(True)).pack(fill='x', pady=3)
-        ttk.Button(right, text='Save & Exit', command=self.save_and_exit).pack(fill='x', pady=(10, 3))
+        ttk.Button(right, text='Save & Exit', command=self.save_and_exit, style=accent).pack(fill='x', pady=(10, 3))
         bottom = ttk.Frame(self.root, padding=(12, 5, 12, 8))
         bottom.pack(fill='x')
         ttk.Label(bottom, text='←/→ navigate tilts   •   Enter next series   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan').pack(anchor='w')
-        ttk.Label(bottom, textvariable=self.status, wraplength=1100).pack(anchor='w', pady=(4, 0))
+        ttk.Label(bottom, textvariable=self.status, style=muted, wraplength=1100).pack(anchor='w', pady=(4, 0))
         for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<Return>', lambda: self.step_series(1)), ('<KP_Enter>', lambda: self.step_series(1)), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
             self.root.bind(key, lambda e, f=fn: self.shortcut(e, f))
 
@@ -1329,9 +1371,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tomostar', default='', help='Folder containing .tomostar files')
     parser.add_argument('--tiltstack', default='', help='Warp ts_stack output folder')
+    parser.add_argument('--classic', action='store_true', help='Use the original native Tk appearance')
     args = parser.parse_args()
     root = tk.Tk()
-    App(root, args.tomostar, args.tiltstack)
+    App(root, args.tomostar, args.tiltstack, classic=args.classic)
     root.mainloop()
 
 
