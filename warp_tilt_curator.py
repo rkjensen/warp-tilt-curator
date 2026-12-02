@@ -19,7 +19,7 @@ from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.3.1'
+APP = 'Warp Tilt Curator v1.3.2'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -156,27 +156,45 @@ def read_angles(path):
 
 
 def match_rows(rows, angles):
-    """Unique order-preserving subsequence, as in Warp StackTilts/UseTilt.
+    """Match each stack slice to a unique tomoSTAR row by absolute angle.
 
-    Earliest and latest greedy solutions coincide iff the mapping is unique.
-    No sign flipping, nearest-angle guessing or automatic angle-offset fitting.
+    rawtlt defines stack order; tomoSTAR row order need not match it.
+    Require one candidate per slice and never reuse a row. Do not infer
+    sign inversions, offsets, or a nearest match outside the tolerance.
     """
-    def walk(indices, values):
-        it = iter(indices)
-        out = []
-        for angle in values:
-            for i in it:
-                if abs(rows[i].angle - angle) <= TOL + 1e-9:
-                    out.append(i)
-                    break
-            else:
-                raise ReviewError('Stack angles do not match tomoSTAR row order. Regenerate the stack from the correct metadata.')
-        return out
-    early = walk(range(len(rows)), angles)
-    late = walk(range(len(rows) - 1, -1, -1), reversed(angles))[::-1]
-    if early != late:
-        raise ReviewError('Ambiguous stack mapping (repeated/near-identical tilt angles). No edits allowed.')
-    return [rows[i] for i in early]
+    if not rows or not angles:
+        raise ReviewError('No tilt angles available for mapping.')
+    mapping = []
+    used = set()
+    for slice_index, angle in enumerate(angles, 1):
+        candidates = [i for i, row in enumerate(rows)
+                      if abs(row.angle - angle) <= TOL + 1e-9]
+        if not candidates:
+            nearest = min(rows, key=lambda row: abs(row.angle - angle))
+            delta = abs(nearest.angle - angle)
+            raise ReviewError(
+                f'No matching tomoSTAR angle for stack slice {slice_index}: '
+                f'rawtlt {angle:.6g} degrees, nearest tomoSTAR '
+                f'{nearest.angle:.6g} degrees (difference {delta:.6g}; '
+                f'tolerance {TOL:g} degrees). '
+                f'Stack: {len(angles)} angles; tomoSTAR: {len(rows)} rows. '
+                'Check that the stack and angle file belong to this tomoSTAR '
+                'and that Warp metadata are current.')
+        if len(candidates) != 1:
+            values = ', '.join(f'{rows[i].angle:.6g}' for i in candidates)
+            raise ReviewError(
+                f'Ambiguous mapping for stack slice {slice_index} '
+                f'({angle:.6g} degrees): tomoSTAR candidates {values}. '
+                'No edits allowed.')
+        i = candidates[0]
+        if i in used:
+            raise ReviewError(
+                f'Ambiguous mapping: stack slice {slice_index} '
+                f'({angle:.6g} degrees) matches a tomoSTAR row already used '
+                'by another slice. No edits allowed.')
+        used.add(i)
+        mapping.append(rows[i])
+    return mapping
 
 
 def backup_paths(path):
