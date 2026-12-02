@@ -9,17 +9,19 @@ import math
 import hashlib
 import json
 import threading
+import queue
+from collections import OrderedDict
 import os
 from pathlib import Path
 import stat
 import tempfile
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.4.0'
+APP = 'Warp Tilt Curator v1.5.0'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -368,6 +370,207 @@ class UndoAction:
     after: bytes | None = None
     archive: Path | None = None
     reviewed: bool = False
+    movies: tuple = ()
+
+
+def atomic_json(path, payload):
+    fd, tmp = tempfile.mkstemp(prefix='.curator-session-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, separators=(',', ':'), allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+class SessionWriter:
+    """Coalesce journal snapshots off the Tk thread; flush explicitly on exit/reload."""
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.requested = None
+        self.generation = 0
+        self.completed = 0
+        self.error = ''
+        self.closed = False
+        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.worker.start()
+
+    def submit(self, path, payload):
+        with self.cv:
+            self.generation += 1
+            self.requested = self.generation, path, payload
+            self.cv.notify()
+            return self.generation
+
+    def result(self, generation, wait=False):
+        with self.cv:
+            if wait:
+                self.cv.wait_for(lambda: self.completed >= generation or self.closed)
+            if self.completed < generation:
+                return None
+            return self.error
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            self.cv.notify_all()
+
+    def run(self):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.closed or self.requested is not None)
+                if self.closed and self.requested is None:
+                    return
+                generation, path, payload = self.requested
+                self.requested = None
+            try:
+                atomic_json(path, payload)
+                error = ''
+            except Exception as exc:
+                error = str(exc)
+            with self.cv:
+                self.completed = generation
+                self.error = error
+                self.cv.notify_all()
+
+
+def session_path(star, stack):
+    key = hashlib.sha256(os.fsencode(str(stack.resolve()))).hexdigest()[:16]
+    return star / f'.warp_tilt_curator_session_{key}.json'
+
+
+def session_fingerprint(s):
+    return {'star': hashlib.sha256(s.doc.raw).hexdigest(),
+            'stack': str(s.stack), 'stack_sig': list(s.stack_sig),
+            'angle_sig': list(s.angle_sig)}
+
+
+def initial_slice(angles, mapping, present):
+    return min(range(len(angles)), key=lambda i: (mapping[i].movie not in present, abs(angles[i]), i))
+
+
+def angular_summary(s):
+    present = s.present
+    rejected = s.rejected or set()
+    kept = sorted(a for a, row in zip(s.angles, s.mapping)
+                  if row.movie in present and row.movie not in rejected)
+    gap = max((b - a for a, b in zip(kept, kept[1:])), default=0.)
+    return kept, gap, len(present - {row.movie for row in s.mapping})
+
+
+def spectrum(image, maximum=512):
+    """Windowed, central, native-pixel crop (not a whole-image FFT)."""
+    h, w = image.shape
+    n = min(h, w, maximum)
+    y, x = (h - n) // 2, (w - n) // 2
+    a = np.array(image[y:y+n, x:x+n], dtype=np.float32, copy=True)
+    finite = np.isfinite(a)
+    if n < 8 or not finite.any():
+        raise ReviewError('Insufficient finite pixels for a power spectrum.')
+    a[~finite] = np.median(a[finite])
+    a -= a.mean()
+    win = np.hanning(n).astype(np.float32)
+    a *= win[:, None] * win[None, :]
+    return np.abs(np.fft.fftshift(np.fft.fft2(a))) ** 2
+
+
+def quality_metrics(image):
+    """Raw descriptive metrics, not CTF resolution or a calibrated quality score."""
+    h, w = image.shape
+    sample = image[::max(1, math.ceil(h/256)), ::max(1, math.ceil(w/256))]
+    sample = np.asarray(sample, dtype=np.float64)
+    finite = sample[np.isfinite(sample)]
+    if not finite.size:
+        return (None, None, None, None)
+    median = float(np.median(finite))
+    contrast = float(np.median(np.abs(finite - median)))
+    try:
+        power = spectrum(image, 256)
+    except ReviewError:
+        return (median, contrast, None, None)
+    n = power.shape[0]
+    f = np.fft.fftshift(np.fft.fftfreq(n))
+    fy, fx = np.meshgrid(f, f, indexing='ij')
+    radius = np.hypot(fx, fy)
+    band = (radius >= .05) & (radius <= .45)
+    total = float(power[band].sum())
+    if not total or not math.isfinite(total):
+        return (median, contrast, None, None)
+    high = float(power[band & (radius >= .25)].sum() / total)
+    # Second angular moment in the mid/high band: 0 isotropic, 1 directional.
+    annulus = (radius >= .15) & (radius <= .45)
+    weights = power[annulus]
+    denom = float(weights.sum())
+    direction = np.arctan2(fy[annulus], fx[annulus])
+    anisotropy = float(abs(np.sum(weights * np.exp(2j * direction))) / denom) if denom else None
+    return (median, contrast, high, anisotropy)
+
+
+class QualityWorker:
+    """A single latest-request worker. No Tk calls; cancellation between slices."""
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.generation = 0
+        self.requested = None
+        self.closed = False
+        self.results = queue.Queue(maxsize=1)
+        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.worker.start()
+
+    def request(self, path=None, sig=None, count=0):
+        with self.cv:
+            self.generation += 1
+            self.requested = (self.generation, path, sig, count) if path else None
+            self.cv.notify()
+            return self.generation
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            self.generation += 1
+            self.requested = None
+            self.cv.notify()
+
+    def run(self):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.closed or self.requested is not None)
+                if self.closed:
+                    return
+                generation, path, sig, count = self.requested
+                self.requested = None
+            values, error = [], None
+            try:
+                if signature(path) != sig:
+                    raise ReviewError('Stack changed; reload folders.')
+                with mrcfile.mmap(str(path), mode='r') as m:
+                    data = m.data
+                    if (1 if data.ndim == 2 else len(data)) != count:
+                        raise ReviewError('Stack count changed; reload folders.')
+                    for i in range(count):
+                        with self.cv:
+                            if self.closed or generation != self.generation:
+                                break
+                        values.append(quality_metrics(data if data.ndim == 2 else data[i]))
+                        # Yield to the main viewer and storage between slices.
+                        with self.cv:
+                            self.cv.wait_for(lambda: self.closed or generation != self.generation, timeout=.015)
+                if signature(path) != sig:
+                    raise ReviewError('Stack changed during analysis.')
+            except Exception as exc:
+                error = str(exc)
+            with self.cv:
+                if self.closed or generation != self.generation:
+                    continue
+                if len(values) != count and error is None:
+                    continue
+                try:
+                    self.results.get_nowait()
+                except queue.Empty:
+                    pass
+                self.results.put_nowait((generation, values, error))
 
 
 class Preloader:
@@ -423,6 +626,9 @@ class Preloader:
                     n = 1 if data.ndim == 2 else len(data)
                     size = data.nbytes // n
                     count = min(n, self.budget // max(1, size))
+                    if start < 0:
+                        angles = read_angles(path.with_suffix('.rawtlt'))
+                        start = min(range(n), key=lambda i: abs(angles[i])) if len(angles) == n else 0
                     for offset in range(count):
                         with self.cv:
                             if self.closed or generation != self.generation:
@@ -461,7 +667,7 @@ class Series:
     angles: list[float] | None = None
     from_backup: bool = False
     rejected: set | None = None
-    index: int = 0
+    index: int = -1
     stack_sig: tuple | None = None
     angle_sig: tuple | None = None
     saved: bool = False
@@ -491,7 +697,8 @@ class Series:
         self.from_backup = from_backup
         self.stack_sig, self.angle_sig = stsig, asig
         self.rejected = set()
-        self.index = min(self.index, len(mapping) - 1)
+        self.index = (initial_slice(angles, mapping, self.present) if self.index < 0
+                      else min(self.index, len(mapping) - 1))
 
     def validate(self):
         if self.doc is None or self.stack is None:
@@ -621,8 +828,16 @@ def configure_appearance(root, classic=False):
 
 
 class App:
-    def __init__(self, root, tomostar='', tiltstack='', classic=False):
+    def __init__(self, root, tomostar='', tiltstack='', classic=False, restore_last=False):
         self.root = root
+        self.last_path = Path.home() / '.warp_tilt_curator_last.json' if restore_last else None
+        if self.last_path and not tomostar and not tiltstack:
+            try:
+                last = json.loads(self.last_path.read_text(encoding='utf-8'))
+                if Path(last['tomostar']).is_dir() and Path(last['tiltstack']).is_dir():
+                    tomostar, tiltstack = last['tomostar'], last['tiltstack']
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         self.root.title(APP)
         self.root.geometry('1250x820')
         self.root.minsize(850, 580)
@@ -657,7 +872,31 @@ class App:
         self.details = tk.StringVar(value='')
         self.summary = tk.StringVar(value='')
         self.classic = classic
+        self.filter_var = tk.StringVar(value='All')
+        self._tree_ids = ()
+        self._tree_states = {}
+        self._visible_ids = ()
+        self._preload_key = None
+        self.session_file = None
+        self.session_job = None
+        self.session_poll = None
+        self.session_writer = None
+        self.session_stale = {}
+        self.session_suspended = False
+        self.session_error = ''
+        self.coverage_key = None
+        self.fft_win = None
+        self.fft_job = None
+        self.fft_photo = None
+        self.qc_win = None
+        self.qc_job = None
+        self.qc_poll = None
+        self.qc_worker = None
+        self.qc_cache = OrderedDict()
+        self.qc_target = None
         self.build()
+        for var in (self.clip, self.invert, self.preload_enabled):
+            var.trace_add('write', lambda *_: self.schedule_session())
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         if tomostar and tiltstack:
             self.root.after(100, self.load_folders)
@@ -686,6 +925,10 @@ class App:
         body.add(middle, weight=5)
         body.add(right, weight=2)
         ttk.Label(left, text='Tilt series', style=section).pack(anchor='w', pady=(0, 5))
+        selector = ttk.Combobox(left, textvariable=self.filter_var, state='readonly',
+                                values=('All', 'Unreviewed', 'Reviewed', 'Pending', 'Blocked'), width=14)
+        selector.pack(fill='x', pady=(0, 5))
+        selector.bind('<<ComboboxSelected>>', self.filter_changed)
         self.series_tree = self.tree(left, ('state',), ('Status',), (95,), name='Name', name_width=150)
         self.series_tree.bind('<<TreeviewSelect>>', self.select_series)
         self.series_tree.bind('<Button-3>', self.delete_series)
@@ -726,6 +969,9 @@ class App:
         ttk.Checkbutton(controls, text='Invert', variable=self.invert, command=self.invert_changed).pack(side='left', padx=4)
         ttk.Checkbutton(controls, text='Lock range', variable=self.lock, command=self.lock_changed).pack(side='left')
         ttk.Button(controls, text='Montage', command=self.open_montage).pack(side='right')
+        self.coverage = tk.Canvas(middle, height=50, background='#202830', highlightthickness=0)
+        self.coverage.pack(fill='x', pady=(0, 4))
+        self.coverage.bind('<Configure>', lambda e: self.draw_coverage())
         ttk.Label(middle, textvariable=self.details, style=muted, wraplength=700).pack(anchor='w', pady=(0, 4))
         nav = ttk.Frame(middle)
         nav.pack(fill='x', pady=(0, 4))
@@ -738,16 +984,21 @@ class App:
         for tree in (self.series_tree, self.tilt_tree):
             for tag, color in [('Reject', '#b91c1c'), ('Removed', '#777777'), ('Pending', '#b91c1c'), ('Saved', '#157347'), ('Blocked', '#b91c1c'), ('Reviewed', '#157347')]:
                 tree.tag_configure(tag, foreground=color)
+        extras = ttk.Frame(right)
+        extras.pack(fill='x', pady=(4, 0))
+        ttk.Button(extras, text='FFT [F]', command=self.toggle_fft).pack(side='left', fill='x', expand=True)
+        ttk.Button(extras, text='Quality…', command=self.open_quality).pack(side='left', fill='x', expand=True, padx=(4, 0))
+        ttk.Button(right, text='Angular cutoff…', command=self.cutoff_dialog).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Clear pending rejects', command=self.clear_rejected).pack(fill='x', pady=4)
-        ttk.Button(right, text='Save current + next', command=self.save_next).pack(fill='x', pady=3)
+        ttk.Button(right, text='Review + next (Shift+Enter)', command=self.save_next).pack(fill='x', pady=3)
         ttk.Button(right, text='Save current (Ctrl+S)', command=lambda: self.save(False)).pack(fill='x', pady=3)
         ttk.Button(right, text='Save all pending', command=lambda: self.save(True)).pack(fill='x', pady=3)
         ttk.Button(right, text='Save & Exit', command=self.save_and_exit, style=accent).pack(fill='x', pady=(10, 3))
         bottom = ttk.Frame(self.root, padding=(12, 5, 12, 8))
         bottom.pack(fill='x')
-        ttk.Label(bottom, text='←/→ navigate tilts   •   Enter next series   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan').pack(anchor='w')
+        ttk.Label(bottom, text='←/→ navigate tilts   •   Enter next series   •   Shift+Enter review & next   •   F FFT   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan').pack(anchor='w')
         ttk.Label(bottom, textvariable=self.status, style=muted, wraplength=1100).pack(anchor='w', pady=(4, 0))
-        for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<Return>', lambda: self.step_series(1)), ('<KP_Enter>', lambda: self.step_series(1)), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
+        for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<Return>', lambda: self.step_series(1)), ('<KP_Enter>', lambda: self.step_series(1)), ('<Shift-Return>', self.save_next), ('<Shift-KP_Enter>', self.save_next), ('<Key-f>', self.toggle_fft), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
             self.root.bind(key, lambda e, f=fn: self.shortcut(e, f))
 
     def tree(self, parent, cols, headings, widths, name, name_width):
@@ -766,7 +1017,7 @@ class App:
         return tree
 
     def shortcut(self, event, fn):
-        if isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Scale)):
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Scale, ttk.Combobox)):
             return
         # Space on buttons should retain normal accessibility behavior.
         if event.keysym == 'space' and isinstance(event.widget, (ttk.Button, ttk.Checkbutton)):
@@ -786,6 +1037,10 @@ class App:
         return not self.dirty() or messagebox.askyesno(APP, 'Discard all unsaved tilt rejections?', parent=self.root)
 
     def close_stack(self):
+        self.cancel_quality()
+        if self.fft_job is not None:
+            self.root.after_cancel(self.fft_job)
+            self.fft_job = None
         if self.render_job is not None:
             self.root.after_cancel(self.render_job)
             self.render_job = None
@@ -795,10 +1050,122 @@ class App:
             self.mrc = None
         self.photo = None
         self.cached_frames = {}
+        self.schedule_fft()
+
+    def schedule_session(self):
+        if self.session_suspended or self.session_file is None:
+            return
+        if self.session_job is None:
+            self.session_job = self.root.after(250, self.queue_session)
+
+    def session_payload(self):
+        records = {}
+        for s in self.series:
+            if s.doc is not None and (s.rejected or s is self.current):
+                records[s.path.name] = {'index': s.index,
+                    'fingerprint': session_fingerprint(s), 'pending': sorted(s.rejected or ())}
+        return {'version': 1, 'current': self.current.path.name if self.current else None,
+                'clip': self.clip.get(), 'invert': self.invert.get(),
+                'preload': self.preload_enabled.get(), 'filter': self.filter_var.get(),
+                'records': records, 'stale': dict(self.session_stale)}
+
+    def cancel_session_callbacks(self):
+        for name in ('session_job', 'session_poll'):
+            job = getattr(self, name)
+            if job is not None:
+                self.root.after_cancel(job)
+                setattr(self, name, None)
+
+    def session_result(self, error):
+        self.session_error = error
+        if error:
+            self.status.set(f'Session recovery unavailable: {error}. Use Save to commit changes.')
+        return not error
+
+    def submit_session(self):
+        if self.session_writer is None:
+            self.session_writer = SessionWriter()
+        return self.session_writer.submit(self.session_file, self.session_payload())
+
+    def queue_session(self):
+        self.cancel_session_callbacks()
+        if self.session_suspended or self.session_file is None:
+            return
+        try:
+            generation = self.submit_session()
+            self.poll_session(generation)
+        except Exception as exc:
+            self.session_result(str(exc))
+
+    def poll_session(self, generation):
+        self.session_poll = None
+        error = self.session_writer.result(generation)
+        if error is None:
+            self.session_poll = self.root.after(100, lambda: self.poll_session(generation))
+        else:
+            self.session_result(error)
+
+    def flush_session(self):
+        self.cancel_session_callbacks()
+        if self.session_suspended or self.session_file is None:
+            return False
+        try:
+            generation = self.submit_session()
+            return self.session_result(self.session_writer.result(generation, wait=True))
+        except Exception as exc:
+            return self.session_result(str(exc))
+
+    def recover_session(self):
+        self.session_stale = {}
+        if not self.session_file.exists():
+            return None, 0, 0
+        data = json.loads(self.session_file.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('records'), dict):
+            raise ReviewError('Unsupported session file; left untouched.')
+        self.session_stale = dict(data.get('stale', {}))
+        clip = data.get('clip', 1.)
+        if isinstance(clip, (int, float)) and math.isfinite(clip):
+            self.clip.set(min(10., max(0., clip)))
+        self.invert.set(bool(data.get('invert', False)))
+        self.preload_enabled.set(bool(data.get('preload', True)))
+        filter_name = data.get('filter', 'All')
+        self.filter_var.set(filter_name if filter_name in ('All', 'Unreviewed', 'Reviewed', 'Pending', 'Blocked') else 'All')
+        current_name = data.get('current')
+        by_name = {s.path.name: s for s in self.series}
+        recovered = stale = 0
+        for name, rec in data['records'].items():
+            if not isinstance(rec, dict) or not isinstance(rec.get('pending'), list):
+                raise ReviewError('Invalid session record; left untouched.')
+            pending = rec['pending']
+            s = by_name.get(name)
+            if not pending and name != current_name:
+                # Avoid reading all previously visited stacks on startup. Restore
+                # their remembered index lazily only after validating their metadata.
+                if s is not None:
+                    s.session_record = rec
+                continue
+            try:
+                if s is None:
+                    raise ReviewError('Series is no longer active.')
+                s.load()
+                if session_fingerprint(s) != rec.get('fingerprint'):
+                    raise ReviewError('Metadata or stack changed.')
+                movies = set(pending)
+                if not movies <= (s.present & {row.movie for row in s.mapping}) or not s.present - movies:
+                    raise ReviewError('Invalid recovered movie selection.')
+                s.index = min(max(0, int(rec.get('index', s.index))), len(s.mapping)-1)
+                s.rejected = movies
+                if movies:
+                    s.reviewed = False
+                    self.undo_history.extend(UndoAction('pending', s, movie=m) for m in sorted(movies))
+                recovered += len(movies)
+            except Exception as exc:
+                if pending:
+                    self.session_stale[name] = {'record': rec, 'reason': str(exc)}
+                    stale += len(pending)
+        return current_name, recovered, stale
 
     def load_folders(self):
-        if not self.discard_ok():
-            return
         if not self.stars.get().strip() or not self.stacks.get().strip():
             messagebox.showerror(APP, 'Select both folders.', parent=self.root)
             return
@@ -811,9 +1178,21 @@ class App:
         except OSError as exc:
             messagebox.showerror(APP, str(exc), parent=self.root)
             return
+        if self.loaded_folders is not None:
+            if self.dirty() and not messagebox.askyesno(APP,
+                    'Keep pending rejections in the session journal and reload/switch folders? ', parent=self.root):
+                return
+            if not self.flush_session() and self.dirty():
+                messagebox.showerror(APP, 'Could not preserve pending changes. Save them before reloading.', parent=self.root)
+                return
+        self.session_suspended = True
         self.close_stack()
         self.current = None
         self.loaded_folders = (star.resolve(), stack.resolve())
+        self.session_file = session_path(*self.loaded_folders)
+        self.session_error = ''
+        self.filter_var.set('All')
+        self._preload_key = None
         self.series = series
         self.preloader.request()
         self.undo_history.clear()
@@ -824,21 +1203,66 @@ class App:
                 s.reviewed = self.review_store.reviewed(s)
         except Exception as exc:
             messagebox.showwarning(APP, f'Review tracking unavailable: {exc}\nCuration remains available.', parent=self.root)
+        name, recovered, stale = None, 0, 0
+        try:
+            name, recovered, stale = self.recover_session()
+        except Exception as exc:
+            self.session_error = str(exc)
+            self.session_file = None  # Do not overwrite an unreadable journal.
+            messagebox.showwarning(APP, f'Session journal unavailable: {exc}', parent=self.root)
         self.rebuild_series_tree()
-        if series:
-            self.go_series(next((i for i, s in enumerate(series) if s.stack), 0))
+        visible = self.visible_indices()
+        if visible:
+            i = next((i for i in visible if series[i].path.name == name),
+                     next((i for i in visible if series[i].stack), visible[0]))
+            self.go_series(i)
         else:
             self.clear_view()
-            self.status.set('No active tomoSTAR files. You can restore a deleted series.')
+            self.status.set('No matching active tilt series. Change the filter or restore a deleted series.')
+        self.session_suspended = False
+        if self.last_path is not None:
+            try:
+                atomic_json(self.last_path, {'tomostar': str(self.loaded_folders[0]), 'tiltstack': str(self.loaded_folders[1])})
+            except OSError as exc:
+                self.status.set(f'Could not remember last folders: {exc}')
+        self.schedule_session()
+        if recovered or stale:
+            self.status.set(f'Recovered {recovered} pending tilt(s); {stale} stale selection(s) preserved but NOT applied.')
+        if stale:
+            messagebox.showwarning(APP, f'{stale} pending selection(s) could not be safely recovered. Their records remain in the journal under stale.', parent=self.root)
+
+    @staticmethod
+    def series_status(s):
+        return 'Blocked' if s.problem else 'Pending' if s.rejected else 'Reviewed' if s.reviewed else 'Unreviewed'
+
+    def visible_indices(self):
+        mode = self.filter_var.get()
+        return [i for i, s in enumerate(self.series) if mode == 'All' or
+                self.series_status(s) == mode or (mode == 'Unreviewed' and self.series_status(s) == 'Pending')]
+
+    def filter_changed(self, event=None):
+        self.refresh_series()
+        visible = self.visible_indices()
+        if not visible:
+            self.clear_view()
+            self.status.set('No tilt series match this filter.')
+        elif self.current is None or self.series.index(self.current) not in visible:
+            self.go_series(visible[0])
+        self.schedule_preload()
+        self.schedule_session()
 
     def rebuild_series_tree(self):
-        self.series_tree.delete(*self.series_tree.get_children())
+        if self._tree_ids:
+            self.series_tree.delete(*self._tree_ids)  # includes detached rows
+        self._tree_states = {}
+        self._visible_ids = ()
+        self._tree_ids = tuple(str(i) for i in range(len(self.series)))
         for i, s in enumerate(self.series):
             self.series_tree.insert('', 'end', iid=str(i), text=s.path.stem)
         self.refresh_series()
         if self.current is not None:
             i = next((i for i, s in enumerate(self.series) if s is self.current), None)
-            if i is not None:
+            if i is not None and str(i) in self._visible_ids:
                 self.series_tree.selection_set(str(i))
                 self.series_tree.see(str(i))
 
@@ -849,8 +1273,11 @@ class App:
         self.canvas.delete('all')
         self.info.set('No series loaded')
         self.details.set('')
+        self.draw_coverage()
+        self.schedule_quality()
         self.schedule_preload()
         self.refresh_series()
+        self.schedule_session()
 
     def delete_series(self, event):
         iid = self.series_tree.identify_row(event.y)
@@ -878,9 +1305,11 @@ class App:
         self.series.pop(i)
         self.rebuild_series_tree()
         if was_current and self.series:
-            self.go_series(min(i, len(self.series) - 1))
-        else:
-            self.schedule_preload()
+            visible = self.visible_indices()
+            if visible:
+                self.go_series(next((j for j in visible if j >= i), visible[-1]))
+        self.schedule_preload()
+        self.schedule_session()
         self.status.set(f'Deleted {s.path.name}. Recoverable archive: {archive.name} in {BACKUPS}/{s.path.name}/.')
         return 'break'
 
@@ -912,9 +1341,15 @@ class App:
 
     def refresh_series(self):
         for i, s in enumerate(self.series):
-            state = ('Blocked' if s.problem else f'{len(s.rejected)} pending' if s.rejected else 'Reviewed' if s.reviewed else 'Unreviewed')
-            tag = 'Pending' if s.rejected else state
-            self.series_tree.item(str(i), values=(state,), tags=(tag,))
+            tag = self.series_status(s)
+            state = f'{len(s.rejected)} pending' if tag == 'Pending' else tag
+            if self._tree_states.get(str(i)) != (state, tag):
+                self.series_tree.item(str(i), values=(state,), tags=(tag,))
+                self._tree_states[str(i)] = (state, tag)
+        visible = tuple(str(i) for i in self.visible_indices())
+        if visible != self._visible_ids or self.series_tree.get_children() != visible:
+            self.series_tree.set_children('', *visible)
+            self._visible_ids = visible
         self.summary.set(f'{sum(s.reviewed and not s.problem and not s.rejected for s in self.series)}/{len(self.series)} reviewed  |  {sum(len(s.rejected or ()) for s in self.series)} pending tilts')
         self.reviewed_var.set(bool(self.current and self.current.reviewed and not self.current.problem))
         self.review_check.state(['!disabled'] if self.current and self.mrc is not None else ['disabled'])
@@ -933,6 +1368,9 @@ class App:
         self.close_stack()
         s = self.series[i]
         self.current = s
+        if str(i) not in self._visible_ids:
+            self.filter_var.set('All')  # explicit undo/restore must be visible
+            self.refresh_series()
         self.series_tree.selection_set(str(i))
         self.series_tree.see(str(i))
         self.tilt_tree.delete(*self.tilt_tree.get_children())
@@ -943,8 +1381,14 @@ class App:
                 s.load()
             else:
                 s.validate()
+            rec = getattr(s, 'session_record', None)
+            if rec is not None:
+                if session_fingerprint(s) == rec.get('fingerprint'):
+                    s.index = min(max(0, int(rec.get('index', s.index))), len(s.mapping)-1)
+                del s.session_record
             self.mrc = mrcfile.mmap(str(s.stack), mode='r')
             self.cached_frames = self.preloader.take(s.stack)
+            self._preload_key = None
             if signature(s.stack) != s.stack_sig:
                 raise ReviewError('Stack changed while opening; reload first.')
             if s.reviewed and self.review_store and not self.review_store.reviewed(s):
@@ -968,7 +1412,10 @@ class App:
             self.details.set('')
             self.status.set(str(exc))
         self.refresh_series()
+        self.draw_coverage()
         self.schedule_preload()
+        self.schedule_quality()
+        self.schedule_session()
 
     def set_reviewed(self, s, value):
         s.reviewed = bool(value)
@@ -996,15 +1443,20 @@ class App:
             except Exception as exc:
                 messagebox.showerror(APP, str(exc), parent=self.root)
         self.refresh_series()
+        self.schedule_preload()
+        self.schedule_session()
 
     def schedule_preload(self):
+        target = None
         if self.preload_enabled.get() and self.current is not None:
-            i = self.series.index(self.current) + 1
-            if i < len(self.series) and self.series[i].stack:
+            current_i = self.series.index(self.current)
+            i = next((i for i in self.visible_indices() if i > current_i and self.series[i].stack), None)
+            if i is not None:
                 s = self.series[i]
-                self.preloader.request(s.stack, s.index)
-                return
-        self.preloader.request()
+                target = (s.stack, s.index)
+        if target != self._preload_key:
+            self._preload_key = target
+            self.preloader.request(*target) if target else self.preloader.request()
 
     def undo(self):
         if not self.undo_history:
@@ -1030,24 +1482,30 @@ class App:
                 s.rejected = set()
                 s.saved = False
                 self.set_reviewed(s, False)
-            elif a.kind == 'pending':
+            elif a.kind in ('pending', 'pending_batch'):
                 s.validate()
-                s.rejected.discard(a.movie)
+                s.rejected.difference_update(a.movies if a.kind == 'pending_batch' else (a.movie,))
                 if a.reviewed and not s.rejected:
                     self.set_reviewed(s, True)
-                s.index = next(i for i, row in enumerate(s.mapping) if row.movie == a.movie)
+                s.index = next((i for i, row in enumerate(s.mapping) if row.movie == a.movie or row.movie in a.movies), s.index)
             self.undo_history.pop()
             self.go_series(next(i for i, t in enumerate(self.series) if t is s))
             self.status.set(f'Undid {a.kind} deletion: {s.path.name}. Existing backups retained.')
         except Exception as exc:
             messagebox.showerror(APP, f'Undo failed: {exc}', parent=self.root)
         self.refresh_series()
+        self.schedule_session()
+        self.schedule_preload()
 
     def step_series(self, delta):
+        visible = self.visible_indices()
         if self.current:
-            i = self.series.index(self.current) + delta
-            if 0 <= i < len(self.series):
-                self.go_series(i)
+            i = self.series.index(self.current)
+            candidates = [j for j in visible if (j-i)*delta > 0]
+            if candidates:
+                self.go_series(min(candidates) if delta > 0 else max(candidates))
+        elif visible:
+            self.go_series(visible[0] if delta > 0 else visible[-1])
 
     def refresh_tilts(self):
         s = self.current
@@ -1058,6 +1516,9 @@ class App:
             self.tilt_tree.item(str(i), values=(f'{s.angles[i]:+.2f}', state, f'{row.dose:.2f}'), tags=(state,))
         self.refresh_series()
         self.update_montage_labels()
+        self.draw_coverage()
+        self.schedule_session()
+        self.schedule_preload()
 
     def select_tilt(self, event=None):
         sel = self.tilt_tree.selection()
@@ -1073,6 +1534,8 @@ class App:
         self.tilt_tree.see(str(i))
         self.update_info()
         self.schedule_render()
+        self.schedule_fft()
+        self.schedule_session()
 
     def update_info(self):
         s = self.current
@@ -1109,6 +1572,10 @@ class App:
             s.rejected.discard(movie)
             self.undo_history = [a for a in self.undo_history
                                  if not (a.kind == 'pending' and a.series is s and a.movie == movie)]
+            for a in self.undo_history:
+                if a.kind == 'pending_batch' and a.series is s:
+                    a.movies = tuple(m for m in a.movies if m != movie)
+            self.undo_history = [a for a in self.undo_history if a.kind != 'pending_batch' or a.movies]
         self.refresh_tilts()
         self.update_info()
         if advance:
@@ -1118,9 +1585,244 @@ class App:
     def clear_rejected(self):
         if self.mrc is not None:
             self.current.rejected.clear()
-            self.undo_history = [a for a in self.undo_history if not (a.kind == 'pending' and a.series is self.current)]
+            self.undo_history = [a for a in self.undo_history if not (a.kind in ('pending', 'pending_batch') and a.series is self.current)]
             self.refresh_tilts()
             self.update_info()
+
+    def draw_coverage(self):
+        c = self.coverage
+        s = self.current
+        w = max(1, c.winfo_width())
+        if self.mrc is None or s is None or not s.mapping:
+            if self.coverage_key != ('empty', w):
+                c.delete('all')
+                c.create_text(w/2, 22, text='Angular coverage — no validated series', fill='#cbd5e1')
+                self.coverage_key = ('empty', w)
+            return
+        key = (id(s), w, tuple(s.angles), frozenset(s.present), frozenset(s.rejected))
+        if key == self.coverage_key:
+            return
+        self.coverage_key = key
+        c.delete('all')
+        present, rejected = s.present, s.rejected
+        kept, gap, unrepresented = angular_summary(s)
+        span = f'{kept[0]:+.1f}° … {kept[-1]:+.1f}°' if kept else 'none'
+        gap_text = f'{gap:.1f}°' if len(kept) >= 2 else '—'
+        suffix = f' • {unrepresented} not in stack' if unrepresented else ''
+        c.create_text(8, 3, anchor='nw', fill='#f1f5f9',
+                      text=f'{len(kept)}/{len(s.angles)} stack tilts retained   |   {span}   |   max gap {gap_text}{suffix}')
+        extent = max(60., max(abs(a) for a in s.angles))
+        left, right = 18, max(19, w-18)
+        def x(a):
+            return left + (a + extent)/(2*extent)*(right-left)
+        c.create_line(left, 29, right, 29, fill='#697785')
+        for a, row in zip(s.angles, s.mapping):
+            color = '#8291a1' if row.movie not in present else '#ed7676' if row.movie in rejected else '#62c4a0'
+            c.create_line(x(a), 21, x(a), 35, fill=color, width=3)
+        for a in (-extent, 0, extent):
+            c.create_text(x(a), 37, anchor='n', text=f'{a:g}°', fill='#cbd5e1', font=('TkDefaultFont', 7))
+
+    def apply_cutoff(self, lower, upper):
+        s = self.current
+        if self.mrc is None or s is None:
+            return 0
+        if not (math.isfinite(lower) and math.isfinite(upper) and lower <= upper):
+            raise ReviewError('Enter a finite lower and upper angle, with lower ≤ upper.')
+        s.validate()
+        present = s.present
+        movies = tuple(row.movie for a, row in zip(s.angles, s.mapping)
+                       if not lower <= a <= upper and row.movie in present and row.movie not in s.rejected)
+        if not movies:
+            return 0
+        s.doc.without(s.rejected | set(movies))  # never leave an empty tomoSTAR
+        self.undo_history.append(UndoAction('pending_batch', s, reviewed=s.reviewed, movies=movies))
+        s.rejected.update(movies)
+        self.set_reviewed(s, False)
+        self.refresh_tilts()
+        self.update_info()
+        self.status.set(f'Marked {len(movies)} tilt(s) outside [{lower:g}, {upper:g}]°. Undo with Ctrl+Z; Save to commit.')
+        return len(movies)
+
+    def cutoff_dialog(self):
+        if self.mrc is None:
+            return
+        text = simpledialog.askstring(APP, 'Keep tilt angles inside this inclusive range (degrees).\n'
+                                      'Enter lower and upper separated by a comma.\n'
+                                      'Only the current series is affected; changes remain pending.',
+                                      initialvalue='-50, 50', parent=self.root)
+        if text is None:
+            return
+        try:
+            lower, upper = map(float, text.split(','))
+            if self.apply_cutoff(lower, upper) == 0:
+                self.status.set('No additional tilts outside the specified range.')
+        except Exception as exc:
+            messagebox.showerror(APP, str(exc), parent=self.root)
+
+    def toggle_fft(self):
+        if self.fft_win is not None:
+            self.close_fft()
+            return
+        if self.mrc is None:
+            return
+        win = self.fft_win = tk.Toplevel(self.root)
+        win.title('Fourier power spectrum')
+        win.geometry('560x600')
+        win.protocol('WM_DELETE_WINDOW', self.close_fft)
+        win.bind('<Key-f>', lambda e: self.close_fft())
+        win.bind('<Escape>', lambda e: self.close_fft())
+        self.fft_title = tk.StringVar(value='')
+        ttk.Label(win, textvariable=self.fft_title, padding=8).pack(anchor='w')
+        self.fft_canvas = tk.Canvas(win, background='#14171c', highlightthickness=0)
+        self.fft_canvas.pack(fill='both', expand=True, padx=8, pady=4)
+        self.fft_canvas.bind('<Configure>', lambda e: self.schedule_fft())
+        ttk.Label(win, text='Log power • Hann window • central native-pixel crop ≤512²\n'
+                            'Frequencies are relative to the input stack sampling.', padding=8).pack(anchor='w')
+        self.schedule_fft()
+
+    def schedule_fft(self):
+        if self.fft_win is None:
+            return
+        if self.fft_job is not None:
+            self.root.after_cancel(self.fft_job)
+        self.fft_job = self.root.after(80, self.draw_fft)
+
+    def draw_fft(self):
+        self.fft_job = None
+        if self.fft_win is None:
+            return
+        c = self.fft_canvas
+        c.delete('all')
+        if self.mrc is None:
+            self.fft_title.set('No validated tilt')
+            return
+        try:
+            s = self.current
+            a = np.log1p(spectrum(self.frame(s.index)))
+            side = max(1, min(c.winfo_width(), c.winfo_height()))
+            pgm = pixels(a, side, side, 1., False)
+            self.fft_photo = tk.PhotoImage(data=pgm, format='PPM')
+            c.create_image(c.winfo_width()/2, c.winfo_height()/2, image=self.fft_photo)
+            self.fft_title.set(f'{s.path.stem} | {s.angles[s.index]:+.2f}° | {a.shape[0]} × {a.shape[1]} pixels')
+        except Exception as exc:
+            self.fft_title.set(f'FFT unavailable: {exc}')
+
+    def close_fft(self):
+        if self.fft_job is not None:
+            self.root.after_cancel(self.fft_job)
+            self.fft_job = None
+        if self.fft_win is not None:
+            self.fft_win.destroy()
+            self.fft_win = None
+        self.fft_photo = None
+
+    def open_quality(self):
+        if self.qc_win is not None:
+            self.qc_win.lift()
+            return
+        win = self.qc_win = tk.Toplevel(self.root)
+        win.title('Per-tilt image quality')
+        win.geometry('790x480')
+        win.protocol('WM_DELETE_WINDOW', self.close_quality)
+        self.qc_title = tk.StringVar(value='')
+        ttk.Label(win, textvariable=self.qc_title, padding=8).pack(anchor='w')
+        ttk.Label(win, text='Automatic analysis while this window is open. Click a row to inspect the tilt.\n'
+                            'Median/MAD are sampled image intensities; spectral metrics use a central crop.\n'
+                            'Angle, dose and specimen content affect these metrics. No automatic rejection.', padding=8).pack(anchor='w')
+        self.qc_tree = self.tree(win, ('angle', 'dose', 'median', 'mad', 'hf', 'aniso'),
+                                 ('Angle °', 'Dose', 'Median', 'MAD', 'HF fraction', 'Anisotropy'),
+                                 (70, 65, 110, 110, 100, 100), name='Slice', name_width=55)
+        self.qc_tree.bind('<<TreeviewSelect>>', self.select_quality_tilt)
+        self.qc_worker = QualityWorker()
+        self.schedule_quality()
+
+    def quality_key(self):
+        s = self.current
+        return (s.stack, s.stack_sig, s.angle_sig, len(s.mapping)) if self.mrc is not None and s is not None else None
+
+    def cancel_quality(self):
+        for name in ('qc_job', 'qc_poll'):
+            job = getattr(self, name)
+            if job is not None:
+                self.root.after_cancel(job)
+                setattr(self, name, None)
+        if self.qc_worker is not None:
+            self.qc_worker.request()
+        self.qc_target = None
+
+    def schedule_quality(self):
+        if self.qc_win is None:
+            return
+        self.cancel_quality()
+        self.qc_tree.delete(*self.qc_tree.get_children())
+        key = self.quality_key()
+        if key is None:
+            self.qc_title.set('No validated tilt series')
+            return
+        self.qc_target = key
+        if key in self.qc_cache:
+            self.qc_cache.move_to_end(key)
+            self.display_quality(self.qc_cache[key])
+            return
+        self.qc_title.set(f'{self.current.path.stem} — analysis queued…')
+        self.qc_job = self.root.after(350, self.start_quality)
+
+    def start_quality(self):
+        self.qc_job = None
+        key = self.qc_target
+        if self.qc_win is None or key is None or key != self.quality_key():
+            return
+        path, sig, _, count = key
+        generation = self.qc_worker.request(path, sig, count)
+        self.qc_title.set(f'{self.current.path.stem} — analysing {count} tilts in background…')
+        self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
+
+    def poll_quality(self, generation, key):
+        self.qc_poll = None
+        if self.qc_win is None or key != self.qc_target or key != self.quality_key():
+            return
+        try:
+            result_gen, values, error = self.qc_worker.results.get_nowait()
+        except queue.Empty:
+            result_gen = None
+        if result_gen != generation:
+            self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
+            return
+        if error:
+            self.qc_title.set(f'Quality analysis failed: {error}')
+            return
+        self.qc_cache[key] = values
+        self.qc_cache.move_to_end(key)
+        while len(self.qc_cache) > 16:
+            self.qc_cache.popitem(last=False)
+        self.display_quality(values)
+
+    def display_quality(self, values):
+        if self.qc_win is None or self.mrc is None:
+            return
+        s = self.current
+        self.qc_tree.delete(*self.qc_tree.get_children())
+        for i, metrics in enumerate(values):
+            formatted = tuple('—' if v is None or not math.isfinite(v) else f'{v:.4g}' for v in metrics)
+            self.qc_tree.insert('', 'end', iid=str(i), text=str(i+1),
+                                values=(f'{s.angles[i]:+.2f}', f'{s.mapping[i].dose:.2f}', *formatted))
+        self.qc_title.set(f'{s.path.stem} — {len(values)} tilts analysed (descriptive metrics)')
+
+    def select_quality_tilt(self, event=None):
+        if self.qc_target != self.quality_key() or self.mrc is None:
+            return
+        sel = self.qc_tree.selection()
+        if sel:
+            self.show(int(sel[0]))
+
+    def close_quality(self):
+        self.cancel_quality()
+        if self.qc_worker is not None:
+            self.qc_worker.close()
+            self.qc_worker = None
+        if self.qc_win is not None:
+            self.qc_win.destroy()
+            self.qc_win = None
 
     def frame(self, i):
         if i in self.cached_frames:
@@ -1290,7 +1992,7 @@ class App:
                 before = s.doc.raw
                 replacement = s.doc.without(s.rejected)
                 done.append(s.save())
-                self.undo_history = [a for a in self.undo_history if not (a.kind == 'pending' and a.series is s)]
+                self.undo_history = [a for a in self.undo_history if not (a.kind in ('pending', 'pending_batch') and a.series is s)]
                 self.undo_history.append(UndoAction('saved', s, before=before, after=replacement))
                 self.set_reviewed(s, True)
         except Exception as exc:
@@ -1302,14 +2004,22 @@ class App:
                 self.update_info()
             else:
                 self.refresh_series()
+            self.flush_session()
         self.status.set(f'Saved {len(done)} file(s), removed {count} tilt(s). Backups: {BACKUPS}/. Use fresh Warp tilt-series metadata before processing.')
         return True
 
     def save_next(self):
-        if self.current and self.mrc is not None and self.save(False):
-            self.set_reviewed(self.current, True)
-            self.refresh_series()
-            self.step_series(1)
+        if self.current and self.mrc is not None:
+            try:
+                self.current.validate()
+            except Exception as exc:
+                messagebox.showerror(APP, str(exc), parent=self.root)
+                return
+            if self.save(False):
+                self.set_reviewed(self.current, True)
+                self.refresh_series()
+                self.schedule_session()
+                self.step_series(1)
 
     def restore(self):
         s = self.current
@@ -1343,6 +2053,13 @@ class App:
             messagebox.showerror(APP, str(exc), parent=self.root)
 
     def shutdown(self):
+        self.flush_session()
+        if self.session_writer is not None:
+            self.session_writer.close()
+        self.close_fft()
+        self.close_quality()
+        if self.qc_worker is not None:
+            self.qc_worker.close()
         self.preloader.close()
         self.close_stack()
         self.root.destroy()
@@ -1364,6 +2081,14 @@ class App:
         if choice is True:
             self.save_and_exit()
         elif choice is False:
+            pending = [(s, set(s.rejected)) for s in self.dirty()]
+            for s, _ in pending:
+                s.rejected.clear()
+            if self.session_file is not None and not self.flush_session():
+                for s, movies in pending:
+                    s.rejected = movies
+                messagebox.showerror(APP, 'Could not clear the recovery journal. Pending selections retained; save or retry before exiting.', parent=self.root)
+                return
             self.shutdown()
 
 
@@ -1372,9 +2097,10 @@ def main():
     parser.add_argument('--tomostar', default='', help='Folder containing .tomostar files')
     parser.add_argument('--tiltstack', default='', help='Warp ts_stack output folder')
     parser.add_argument('--classic', action='store_true', help='Use the original native Tk appearance')
+    parser.add_argument('--no-restore', action='store_true', help='Do not reopen last-used folders automatically')
     args = parser.parse_args()
     root = tk.Tk()
-    App(root, args.tomostar, args.tiltstack, classic=args.classic)
+    App(root, args.tomostar, args.tiltstack, classic=args.classic, restore_last=not args.no_restore)
     root.mainloop()
 
 
