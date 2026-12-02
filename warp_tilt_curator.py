@@ -10,18 +10,19 @@ import hashlib
 import json
 import threading
 import queue
-from collections import OrderedDict
+from collections import OrderedDict, Counter
 import os
 from pathlib import Path
 import stat
 import tempfile
+import xml.etree.ElementTree as ET
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.5.1'
+APP = 'Warp Tilt Curator v1.6.0'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -508,6 +509,81 @@ def quality_metrics(image):
     return (median, contrast, high, anisotropy)
 
 
+QC_NAMES = ('Median', 'MAD', 'HF fraction', 'Anisotropy', 'CTF fit', 'Motion', 'Defocus', 'Astigmatism')
+QC_DIRECTIONS = (0, 0, -1, 1, 1, 1, 0, 1)  # 0: both, -1: low, 1: high
+
+
+def movie_stem(movie):
+    return Path(movie.replace(chr(92), '/')).stem
+
+
+def warp_xml_metrics(folder, movie):
+    """Read Warp frame-series XML by movie stem, never by tilt angle or index."""
+    missing = (None,) * 4
+    if not folder:
+        return missing
+    path = Path(folder) / (movie_stem(movie) + '.xml')
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError, ValueError):
+        return missing
+    if root.tag != 'Movie':
+        return missing
+
+    def number(value, lower=None, strict=False):
+        try:
+            x = float(value)
+            if math.isfinite(x) and (lower is None or x > lower or (x == lower and not strict)):
+                return x
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return None
+
+    ctf = root.find('CTF')
+    params = {} if ctf is None else {p.get('Name'): p.get('Value') for p in ctf.findall('Param')}
+    fitted = root.find('OptionsCTF') is not None
+    res = number(root.get('CTFResolutionEstimate'), 0, True) if fitted else None
+    motion = number(root.get('MeanFrameMovement'), 0) if root.find('OptionsMovement') is not None else None
+    df = number(params.get('Defocus')) if fitted else None
+    astig = number(params.get('DefocusDelta')) if fitted else None
+    return res, motion, df, abs(astig) if astig is not None else None
+
+
+def quality_flags(angles, values):
+    """Conservative leave-one-out local angle trend, with robust residual scale.
+
+    At least eight finite measurements per metric; fit to up to ten nearest
+    angular peers, use median pairwise slope and MAD residuals. A 5% local
+    magnitude floor avoids dividing by near-zero numerical noise. Heuristic only.
+    """
+    flags = [list() for _ in angles]
+    for col, (name, direction) in enumerate(zip(QC_NAMES, QC_DIRECTIONS)):
+        valid = [(i, float(row[col])) for i, row in enumerate(values)
+                 if col < len(row) and row[col] is not None and math.isfinite(row[col])]
+        if len(valid) < 8:
+            continue
+        for i, value in valid:
+            peers = sorted(((j, v) for j, v in valid if j != i),
+                           key=lambda p: (abs(angles[p[0]] - angles[i]), p[0]))[:10]
+            x = np.array([angles[j] - angles[i] for j, _ in peers], dtype=float)
+            y = np.array([v for _, v in peers], dtype=float)
+            a, b = np.triu_indices(len(peers), 1)
+            dx = x[b] - x[a]
+            good = np.abs(dx) > 1e-8
+            if not good.any():
+                continue
+            slope = float(np.median((y[b][good] - y[a][good]) / dx[good]))
+            baseline = float(np.median(y - slope*x))
+            residual = y - slope*x - baseline
+            scale = max(1.4826 * float(np.median(np.abs(residual))),
+                        .05 * float(np.median(np.abs(y))), 1e-8)
+            delta = (value - baseline) / scale
+            score = abs(delta) if direction == 0 else direction*delta
+            if score > 3.5:
+                flags[i].append(name)
+    return tuple(tuple(names) for names in flags)
+
+
 class QualityWorker:
     """A single latest-request worker. No Tk calls; cancellation between slices."""
     def __init__(self):
@@ -519,10 +595,10 @@ class QualityWorker:
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
 
-    def request(self, path=None, sig=None, count=0):
+    def request(self, path=None, sig=None, count=0, xml_folder=None, movies=(), angles=()):
         with self.cv:
             self.generation += 1
-            self.requested = (self.generation, path, sig, count) if path else None
+            self.requested = (self.generation, path, sig, count, xml_folder, movies, angles) if path else None
             self.cv.notify()
             return self.generation
 
@@ -539,9 +615,10 @@ class QualityWorker:
                 self.cv.wait_for(lambda: self.closed or self.requested is not None)
                 if self.closed:
                     return
-                generation, path, sig, count = self.requested
+                generation, path, sig, count, xml_folder, movies, angles = self.requested
                 self.requested = None
             values, error = [], None
+            stems = Counter(movie_stem(m).casefold() for m in movies)
             try:
                 if signature(path) != sig:
                     raise ReviewError('Stack changed; reload folders.')
@@ -553,18 +630,24 @@ class QualityWorker:
                         with self.cv:
                             if self.closed or generation != self.generation:
                                 break
-                        values.append(quality_metrics(data if data.ndim == 2 else data[i]))
+                        metrics = quality_metrics(data if data.ndim == 2 else data[i])
+                        if movies:
+                            metrics += (warp_xml_metrics(xml_folder, movies[i])
+                                        if stems[movie_stem(movies[i]).casefold()] == 1 else (None,) * 4)
+                        values.append(metrics)
                         # Yield to the main viewer and storage between slices.
                         with self.cv:
                             self.cv.wait_for(lambda: self.closed or generation != self.generation, timeout=.015)
                 if signature(path) != sig:
                     raise ReviewError('Stack changed during analysis.')
+                if angles and len(values) == count:
+                    values = (values, quality_flags(angles, values))
             except Exception as exc:
                 error = str(exc)
             with self.cv:
                 if self.closed or generation != self.generation:
                     continue
-                if len(values) != count and error is None:
+                if len(values[0] if angles and isinstance(values, tuple) else values) != count and error is None:
                     continue
                 try:
                     self.results.get_nowait()
@@ -874,6 +957,10 @@ class App:
         self.summary = tk.StringVar(value='')
         self.classic = classic
         self.filter_var = tk.StringVar(value='All')
+        self.search_var = tk.StringVar(value='')
+        self.xml_folder = tk.StringVar(value='')
+        self.search_job = None
+        self.qc_flags = ()
         self._tree_ids = ()
         self._tree_states = {}
         self._visible_ids = ()
@@ -896,6 +983,8 @@ class App:
         self.qc_cache = OrderedDict()
         self.qc_target = None
         self.build()
+        self.search_var.trace_add('write', self.queue_search)
+        self.root.bind('<Destroy>', self.cancel_search_on_destroy, add='+')
         for var in (self.clip, self.invert, self.preload_enabled, self.start_at_zero):
             var.trace_add('write', lambda *_: self.schedule_session())
         self.root.protocol('WM_DELETE_WINDOW', self.close)
@@ -930,6 +1019,14 @@ class App:
                                 values=('All', 'Unreviewed', 'Reviewed', 'Pending', 'Blocked'), width=14)
         selector.pack(fill='x', pady=(0, 5))
         selector.bind('<<ComboboxSelected>>', self.filter_changed)
+        ttk.Label(left, text='Search series (Ctrl+F)', style=muted).pack(anchor='w')
+        search = ttk.Frame(left)
+        search.pack(fill='x', pady=(0, 5))
+        self.search_entry = ttk.Entry(search, textvariable=self.search_var, width=15)
+        self.search_entry.pack(side='left', fill='x', expand=True)
+        self.search_entry.bind('<Return>', self.finish_search)
+        self.search_entry.bind('<Escape>', self.clear_search)
+        ttk.Button(search, text='Clear', width=5, command=self.clear_search).pack(side='right')
         self.series_tree = self.tree(left, ('state',), ('Status',), (95,), name='Name', name_width=150)
         self.series_tree.bind('<<TreeviewSelect>>', self.select_series)
         self.series_tree.bind('<Button-3>', self.delete_series)
@@ -986,12 +1083,13 @@ class App:
         self.tilt_tree.bind('<<TreeviewSelect>>', self.select_tilt)
         self.tilt_tree.bind('<Double-Button-1>', lambda e: self.toggle())
         for tree in (self.series_tree, self.tilt_tree):
-            for tag, color in [('Reject', '#b91c1c'), ('Removed', '#777777'), ('Pending', '#b91c1c'), ('Saved', '#157347'), ('Blocked', '#b91c1c'), ('Reviewed', '#157347')]:
+            for tag, color in [('Reject', '#b91c1c'), ('Removed', '#777777'), ('Pending', '#b91c1c'), ('Saved', '#157347'), ('Blocked', '#b91c1c'), ('Reviewed', '#157347'), ('Flagged', '#b45309')]:
                 tree.tag_configure(tag, foreground=color)
         extras = ttk.Frame(right)
         extras.pack(fill='x', pady=(4, 0))
         ttk.Button(extras, text='FFT [F]', command=self.toggle_fft).pack(side='left', fill='x', expand=True)
         ttk.Button(extras, text='Quality…', command=self.open_quality).pack(side='left', fill='x', expand=True, padx=(4, 0))
+        ttk.Button(right, text='Next flagged tilt [N]', command=self.next_flagged).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Angular cutoff…', command=self.cutoff_dialog).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Clear pending rejects', command=self.clear_rejected).pack(fill='x', pady=4)
         ttk.Button(right, text='Review + next (Shift+Enter)', command=self.save_next).pack(fill='x', pady=3)
@@ -1000,10 +1098,11 @@ class App:
         ttk.Button(right, text='Save & Exit', command=self.save_and_exit, style=accent).pack(fill='x', pady=(10, 3))
         bottom = ttk.Frame(self.root, padding=(12, 5, 12, 8))
         bottom.pack(fill='x')
-        ttk.Label(bottom, text='←/→ navigate tilts   •   Enter next series   •   Shift+Enter review & next   •   F FFT   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan').pack(anchor='w')
+        ttk.Label(bottom, text='←/→ navigate tilts   •   Enter next series   •   Shift+Enter review & next   •   F FFT   •   N flagged   •   Home 0°   •   Backspace previous series   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan', wraplength=1100).pack(anchor='w')
         ttk.Label(bottom, textvariable=self.status, style=muted, wraplength=1100).pack(anchor='w', pady=(4, 0))
-        for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<Return>', lambda: self.step_series(1)), ('<KP_Enter>', lambda: self.step_series(1)), ('<Shift-Return>', self.save_next), ('<Shift-KP_Enter>', self.save_next), ('<Key-f>', self.toggle_fft), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
+        for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<Return>', lambda: self.step_series(1)), ('<KP_Enter>', lambda: self.step_series(1)), ('<Shift-Return>', self.save_next), ('<Shift-KP_Enter>', self.save_next), ('<Key-f>', self.toggle_fft), ('<Key-n>', self.next_flagged), ('<Home>', self.jump_zero), ('<BackSpace>', lambda: self.step_series(-1)), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
             self.root.bind(key, lambda e, f=fn: self.shortcut(e, f))
+        self.root.bind('<Control-f>', self.focus_search)
 
     def tree(self, parent, cols, headings, widths, name, name_width):
         frame = ttk.Frame(parent)
@@ -1071,7 +1170,7 @@ class App:
         return {'version': 1, 'current': self.current.path.name if self.current else None,
                 'clip': self.clip.get(), 'invert': self.invert.get(),
                 'preload': self.preload_enabled.get(), 'start_at_zero': self.start_at_zero.get(),
-                'filter': self.filter_var.get(),
+                'filter': self.filter_var.get(), 'xml_folder': self.xml_folder.get(),
                 'records': records, 'stale': dict(self.session_stale)}
 
     def cancel_session_callbacks(self):
@@ -1134,6 +1233,8 @@ class App:
         self.invert.set(bool(data.get('invert', False)))
         self.preload_enabled.set(bool(data.get('preload', True)))
         self.start_at_zero.set(bool(data.get('start_at_zero', False)))
+        folder = data.get('xml_folder', '')
+        self.xml_folder.set(folder if isinstance(folder, str) else '')
         filter_name = data.get('filter', 'All')
         self.filter_var.set(filter_name if filter_name in ('All', 'Unreviewed', 'Reviewed', 'Pending', 'Blocked') else 'All')
         current_name = data.get('current')
@@ -1192,6 +1293,11 @@ class App:
                 messagebox.showerror(APP, 'Could not preserve pending changes. Save them before reloading.', parent=self.root)
                 return
         self.session_suspended = True
+        self.cancel_search()
+        if self.search_var.get():
+            self.search_var.set('')
+        self.xml_folder.set('')
+        self.qc_cache.clear()
         self.close_stack()
         self.current = None
         self.loaded_folders = (star.resolve(), stack.resolve())
@@ -1243,15 +1349,62 @@ class App:
 
     def visible_indices(self):
         mode = self.filter_var.get()
-        return [i for i, s in enumerate(self.series) if mode == 'All' or
-                self.series_status(s) == mode or (mode == 'Unreviewed' and self.series_status(s) == 'Pending')]
+        query = self.search_var.get().strip().casefold()
+        if not query and mode == 'All':
+            return list(range(len(self.series)))
+        visible = []
+        for i, s in enumerate(self.series):
+            if query and query not in s.path.name.casefold():
+                continue
+            state = self.series_status(s)
+            if mode == 'All' or state == mode or (mode == 'Unreviewed' and state == 'Pending'):
+                visible.append(i)
+        return visible
+
+    def cancel_search(self):
+        if self.search_job is not None:
+            self.root.after_cancel(self.search_job)
+            self.search_job = None
+
+    def cancel_search_on_destroy(self, event):
+        if event.widget is self.root:
+            self.cancel_search()
+
+    def queue_search(self, *args):
+        self.cancel_search()
+        if not self.session_suspended:
+            self.search_job = self.root.after(200, self.apply_search)
+
+    def apply_search(self):
+        self.search_job = None
+        self.filter_changed()
+
+    def finish_search(self, event=None):
+        self.cancel_search()
+        self.apply_search()
+        self.canvas.focus_set()
+        return 'break'
+
+    def clear_search(self, event=None):
+        self.search_var.set('')
+        return self.finish_search()
+
+    def focus_search(self, event=None):
+        self.search_entry.focus_set()
+        self.search_entry.selection_range(0, 'end')
+        return 'break'
+
+    def jump_zero(self):
+        if self.mrc is not None:
+            s = self.current
+            self.show(initial_slice(s.angles, s.mapping, s.present - s.rejected))
 
     def filter_changed(self, event=None):
         self.refresh_series()
         visible = self.visible_indices()
         if not visible:
             self.clear_view()
-            self.status.set('No tilt series match this filter.')
+            self.status.set('No tilt series match the search and review filter.')
         elif self.current is None or self.series.index(self.current) not in visible:
             self.go_series(visible[0])
         self.schedule_preload()
@@ -1376,6 +1529,9 @@ class App:
         self.current = s
         if str(i) not in self._visible_ids:
             self.filter_var.set('All')  # explicit undo/restore must be visible
+            if self.search_var.get():
+                self.search_var.set('')
+                self.cancel_search()
             self.refresh_series()
         self.series_tree.selection_set(str(i))
         self.series_tree.see(str(i))
@@ -1520,7 +1676,9 @@ class App:
             return
         for i, row in enumerate(s.mapping):
             state = s.state(i)
-            self.tilt_tree.item(str(i), values=(f'{s.angles[i]:+.2f}', state, f'{row.dose:.2f}'), tags=(state,))
+            flagged = state == 'Keep' and i < len(self.qc_flags) and bool(self.qc_flags[i])
+            self.tilt_tree.item(str(i), values=(f'{s.angles[i]:+.2f}', 'Keep !' if flagged else state, f'{row.dose:.2f}'),
+                                tags=('Flagged' if flagged else state,))
         self.refresh_series()
         self.update_montage_labels()
         self.draw_coverage()
@@ -1729,23 +1887,69 @@ class App:
             return
         win = self.qc_win = tk.Toplevel(self.root)
         win.title('Per-tilt image quality')
-        win.geometry('790x480')
+        win.geometry(f'{min(1190, win.winfo_screenwidth()-40)}x{min(500, win.winfo_screenheight()-80)}')
         win.protocol('WM_DELETE_WINDOW', self.close_quality)
         self.qc_title = tk.StringVar(value='')
         ttk.Label(win, textvariable=self.qc_title, padding=8).pack(anchor='w')
         ttk.Label(win, text='Automatic analysis while this window is open. Click a row to inspect the tilt.\n'
                             'Median/MAD are sampled image intensities; spectral metrics use a central crop.\n'
                             'Angle, dose and specimen content affect these metrics. No automatic rejection.', padding=8).pack(anchor='w')
-        self.qc_tree = self.tree(win, ('angle', 'dose', 'median', 'mad', 'hf', 'aniso'),
-                                 ('Angle °', 'Dose', 'Median', 'MAD', 'HF fraction', 'Anisotropy'),
-                                 (70, 65, 110, 110, 100, 100), name='Slice', name_width=55)
+        controls = ttk.Frame(win, padding=8)
+        controls.pack(fill='x')
+        ttk.Label(controls, text='Warp frame-series XML folder:').pack(side='left')
+        ttk.Label(controls, textvariable=self.xml_folder, wraplength=440).pack(side='left', fill='x', expand=True)
+        ttk.Button(controls, text='Browse…', command=self.choose_xml).pack(side='left')
+        ttk.Button(controls, text='Clear XML', command=lambda: self.set_xml_folder('')).pack(side='left')
+        ttk.Button(controls, text='Refresh', command=self.refresh_quality).pack(side='left')
+        ttk.Button(controls, text='Next flagged [N]', command=self.next_flagged).pack(side='left')
+        self.qc_tree = self.tree(win, ('angle', 'dose', 'median', 'mad', 'hf', 'aniso', 'ctf', 'motion', 'df', 'astig', 'flags'),
+                                 ('Angle °', 'Dose', 'Median', 'MAD', 'HF fraction', 'Anisotropy', 'CTF Å', 'Motion Å/frame', 'Defocus µm', 'Astig. µm', 'Flags'),
+                                 (55, 55, 75, 75, 75, 80, 65, 110, 85, 80, 210), name='Slice', name_width=45)
+        hbar = ttk.Scrollbar(self.qc_tree.master, orient='horizontal', command=self.qc_tree.xview)
+        self.qc_tree.configure(xscrollcommand=hbar.set)
+        hbar.pack(side='bottom', fill='x', before=self.qc_tree)
+        self.qc_tree.tag_configure('Flagged', foreground='#b45309')
+        win.bind('<Key-n>', lambda e: self.shortcut(e, self.next_flagged))
         self.qc_tree.bind('<<TreeviewSelect>>', self.select_quality_tilt)
         self.qc_worker = QualityWorker()
         self.schedule_quality()
 
+    def choose_xml(self):
+        folder = filedialog.askdirectory(parent=self.qc_win, initialdir=self.xml_folder.get() or str(self.loaded_folders[0].parent if self.loaded_folders else Path.cwd()))
+        if folder:
+            self.set_xml_folder(folder)
+
+    def set_xml_folder(self, folder):
+        self.xml_folder.set(folder)
+        self.refresh_quality()
+        self.schedule_session()
+
+    def refresh_quality(self):
+        self.qc_cache.clear()
+        self.schedule_quality()
+
+    def next_flagged(self):
+        if self.mrc is None:
+            return
+        if self.qc_target != self.quality_key() or not self.qc_flags:
+            if self.qc_win is None:
+                self.open_quality()
+                self.status.set('Quality analysis opened; press N again when ready.')
+            else:
+                self.status.set('Quality analysis not ready; press N again when complete.')
+            return
+        s = self.current
+        candidates = [i for i, names in enumerate(self.qc_flags) if names and s.state(i) == 'Keep']
+        if not candidates:
+            self.status.set('No retained tilts flagged by the heuristic.')
+            return
+        i = next((i for i in candidates if i > s.index), candidates[0])
+        self.show(i)
+        self.status.set('Flagged: ' + ', '.join(self.qc_flags[i]))
+
     def quality_key(self):
         s = self.current
-        return (s.stack, s.stack_sig, s.angle_sig, len(s.mapping)) if self.mrc is not None and s is not None else None
+        return (s.stack, s.stack_sig, s.angle_sig, len(s.mapping), self.xml_folder.get(), tuple(r.movie for r in s.mapping)) if self.mrc is not None and s is not None else None
 
     def cancel_quality(self):
         for name in ('qc_job', 'qc_poll'):
@@ -1756,11 +1960,22 @@ class App:
         if self.qc_worker is not None:
             self.qc_worker.request()
         self.qc_target = None
+        self.qc_flags = ()
 
     def schedule_quality(self):
         if self.qc_win is None:
+            self.qc_flags, self.qc_target = (), None
+            # Cached results can be browsed with N even after the analysis window closes.
+            if self.qc_cache:
+                key = self.quality_key()
+                if key in self.qc_cache:
+                    self.qc_target = key
+                    _, self.qc_flags = self.qc_cache[key]
+                    self.refresh_tilts()
             return
         self.cancel_quality()
+        if self.mrc is not None:
+            self.refresh_tilts()
         self.qc_tree.delete(*self.qc_tree.get_children())
         key = self.quality_key()
         if key is None:
@@ -1779,8 +1994,8 @@ class App:
         key = self.qc_target
         if self.qc_win is None or key is None or key != self.quality_key():
             return
-        path, sig, _, count = key
-        generation = self.qc_worker.request(path, sig, count)
+        path, sig, _, count, folder, movies = key
+        generation = self.qc_worker.request(path, sig, count, folder, movies, tuple(self.current.angles))
         self.qc_title.set(f'{self.current.path.stem} — analysing {count} tilts in background…')
         self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
 
@@ -1804,16 +2019,22 @@ class App:
             self.qc_cache.popitem(last=False)
         self.display_quality(values)
 
-    def display_quality(self, values):
+    def display_quality(self, result):
         if self.qc_win is None or self.mrc is None:
             return
         s = self.current
+        values, self.qc_flags = result
         self.qc_tree.delete(*self.qc_tree.get_children())
         for i, metrics in enumerate(values):
             formatted = tuple('—' if v is None or not math.isfinite(v) else f'{v:.4g}' for v in metrics)
+            names = self.qc_flags[i]
             self.qc_tree.insert('', 'end', iid=str(i), text=str(i+1),
-                                values=(f'{s.angles[i]:+.2f}', f'{s.mapping[i].dose:.2f}', *formatted))
-        self.qc_title.set(f'{s.path.stem} — {len(values)} tilts analysed (descriptive metrics)')
+                                values=(f'{s.angles[i]:+.2f}', f'{s.mapping[i].dose:.2f}', *formatted, ', '.join(names)),
+                                tags=('Flagged',) if names else ())
+        matched = sum(any(v is not None for v in row[4:]) for row in values)
+        self.qc_title.set(f'{s.path.stem} — {len(values)} tilts analysed, {sum(bool(f) for f in self.qc_flags)} flagged; '
+                          f'Warp metrics available for {matched}/{len(values)}. Heuristic, not automatic rejection.')
+        self.refresh_tilts()
 
     def select_quality_tilt(self, event=None):
         if self.qc_target != self.quality_key() or self.mrc is None:
@@ -1823,7 +2044,10 @@ class App:
             self.show(int(sel[0]))
 
     def close_quality(self):
+        key, flags = self.qc_target, self.qc_flags
         self.cancel_quality()
+        if key is not None and key == self.quality_key() and flags:
+            self.qc_target, self.qc_flags = key, flags
         if self.qc_worker is not None:
             self.qc_worker.close()
             self.qc_worker = None
@@ -2060,6 +2284,7 @@ class App:
             messagebox.showerror(APP, str(exc), parent=self.root)
 
     def shutdown(self):
+        self.cancel_search()
         self.flush_session()
         if self.session_writer is not None:
             self.session_writer.close()
