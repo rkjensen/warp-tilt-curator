@@ -10,7 +10,7 @@ import tkinter as tk
 import numpy as np
 from test_curator import fixture
 from warp_tilt_curator import (App, QualityWorker, quality_flags, warp_xml_metrics,
-                               signature, movie_stem, Tomostar, backup_paths)
+                               signature, movie_stem, movie_xml_path, Tomostar, backup_paths)
 
 
 def xml(res=4., motion=1., defocus=2., astig=.15, options=True):
@@ -38,6 +38,25 @@ class QCTests(unittest.TestCase):
             self.assertEqual(warp_xml_metrics(folder, movie), (None,)*4)
             self.assertEqual(warp_xml_metrics(folder, 'unknown.eer'), (None,)*4)
             self.assertEqual(warp_xml_metrics('', movie), (None,)*4)
+
+    def test_automatic_xml_paths_and_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            stars = root/'tomostar'; stars.mkdir()
+            first = root/'warp_frameseries'; first.mkdir()
+            second = root/'other'; second.mkdir()
+            fallback = root/'fallback'; fallback.mkdir()
+            (first/'same.xml').write_text(xml(res=4.))
+            (second/'same.xml').write_text(xml(res=8.))
+            (fallback/'same.xml').write_text(xml(res=12.))
+            self.assertEqual(movie_xml_path('../warp_frameseries/same.mrc', stars), stars/'../warp_frameseries/same.xml')
+            self.assertEqual(warp_xml_metrics('', '../warp_frameseries/same.mrc', stars)[0], 4.)
+            self.assertEqual(warp_xml_metrics(fallback, str(second/'same.eer'), stars, False)[0], 8.)
+            self.assertEqual(warp_xml_metrics(fallback, '../missing/same.mrc', stars)[0], 12.)
+            self.assertEqual(warp_xml_metrics(fallback, '../missing/same.mrc', stars, False), (None,)*4)
+            (first/'same.xml').write_text('<Movie')
+            self.assertEqual(warp_xml_metrics(fallback, '../warp_frameseries/same.mrc', stars), (None,)*4)
+            self.assertEqual(warp_xml_metrics('', r'..\other\same.mrc', stars)[0], 8.)
 
     def test_smooth_angular_trend_and_injected_outliers(self):
         angles = np.linspace(-60,60,41)
@@ -143,6 +162,18 @@ class QCGUITests(unittest.TestCase):
         self.assertEqual(self.star.read_bytes(),original)
         self.assertFalse(backup_paths(self.star))
         self.assertEqual(a.session_payload()['xml_folder'],str(self.xml_folder))
+
+    def test_automatic_xml_in_gui(self):
+        a = self.app
+        # The synthetic fixture references ../frames/tilt N.eer.
+        self.xml_folder.rename(self.star.parent.parent/'frames')
+        self.assertEqual(a.xml_folder.get(), '')
+        a.open_quality()
+        self.assertTrue(self.wait(lambda: len(a.qc_tree.get_children()) == 13))
+        self.assertIn('CTF fit', a.qc_flags[4])
+        self.assertIn('Motion', a.qc_flags[9])
+        self.assertIn('13/13', a.qc_title.get())
+        self.assertFalse(a.current.rejected)
 
     def test_search_filter_and_shortcuts(self):
         a=self.app

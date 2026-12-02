@@ -12,7 +12,7 @@ import threading
 import queue
 from collections import OrderedDict, Counter
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
 import tempfile
 import xml.etree.ElementTree as ET
@@ -22,7 +22,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.6.0'
+APP = 'Warp Tilt Curator v1.6.1'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -517,12 +517,24 @@ def movie_stem(movie):
     return Path(movie.replace(chr(92), '/')).stem
 
 
-def warp_xml_metrics(folder, movie):
-    """Read Warp frame-series XML by movie stem, never by tilt angle or index."""
+def movie_xml_path(movie, star_dir):
+    """Resolve a movie path relative to its original tomoSTAR directory."""
+    path = Path(movie.replace(chr(92), '/'))
+    if path.is_absolute():
+        return path.with_suffix('.xml')
+    if PureWindowsPath(movie).drive or star_dir is None:
+        return None  # Foreign drive or no trustworthy relative-path base.
+    return (Path(star_dir) / path).with_suffix('.xml')
+
+
+def warp_xml_metrics(folder, movie, star_dir=None, allow_fallback=True):
+    """Prefer the full movie path; use a unique basename fallback if missing."""
     missing = (None,) * 4
-    if not folder:
-        return missing
-    path = Path(folder) / (movie_stem(movie) + '.xml')
+    path = movie_xml_path(movie, star_dir)
+    if path is None or not path.is_file():
+        if not folder or not allow_fallback:
+            return missing
+        path = Path(folder) / (movie_stem(movie) + '.xml')
     try:
         root = ET.parse(path).getroot()
     except (OSError, ET.ParseError, ValueError):
@@ -595,10 +607,10 @@ class QualityWorker:
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
 
-    def request(self, path=None, sig=None, count=0, xml_folder=None, movies=(), angles=()):
+    def request(self, path=None, sig=None, count=0, xml_folder=None, movies=(), angles=(), star_dir=None):
         with self.cv:
             self.generation += 1
-            self.requested = (self.generation, path, sig, count, xml_folder, movies, angles) if path else None
+            self.requested = (self.generation, path, sig, count, xml_folder, movies, angles, star_dir) if path else None
             self.cv.notify()
             return self.generation
 
@@ -615,7 +627,7 @@ class QualityWorker:
                 self.cv.wait_for(lambda: self.closed or self.requested is not None)
                 if self.closed:
                     return
-                generation, path, sig, count, xml_folder, movies, angles = self.requested
+                generation, path, sig, count, xml_folder, movies, angles, star_dir = self.requested
                 self.requested = None
             values, error = [], None
             stems = Counter(movie_stem(m).casefold() for m in movies)
@@ -632,8 +644,8 @@ class QualityWorker:
                                 break
                         metrics = quality_metrics(data if data.ndim == 2 else data[i])
                         if movies:
-                            metrics += (warp_xml_metrics(xml_folder, movies[i])
-                                        if stems[movie_stem(movies[i]).casefold()] == 1 else (None,) * 4)
+                            metrics += warp_xml_metrics(xml_folder, movies[i], star_dir,
+                                allow_fallback=stems[movie_stem(movies[i]).casefold()] == 1)
                         values.append(metrics)
                         # Yield to the main viewer and storage between slices.
                         with self.cv:
@@ -1896,10 +1908,10 @@ class App:
                             'Angle, dose and specimen content affect these metrics. No automatic rejection.', padding=8).pack(anchor='w')
         controls = ttk.Frame(win, padding=8)
         controls.pack(fill='x')
-        ttk.Label(controls, text='Warp frame-series XML folder:').pack(side='left')
+        ttk.Label(controls, text='XML: automatic (tomoSTAR paths). Fallback folder:').pack(side='left')
         ttk.Label(controls, textvariable=self.xml_folder, wraplength=440).pack(side='left', fill='x', expand=True)
         ttk.Button(controls, text='Browse…', command=self.choose_xml).pack(side='left')
-        ttk.Button(controls, text='Clear XML', command=lambda: self.set_xml_folder('')).pack(side='left')
+        ttk.Button(controls, text='Clear fallback', command=lambda: self.set_xml_folder('')).pack(side='left')
         ttk.Button(controls, text='Refresh', command=self.refresh_quality).pack(side='left')
         ttk.Button(controls, text='Next flagged [N]', command=self.next_flagged).pack(side='left')
         self.qc_tree = self.tree(win, ('angle', 'dose', 'median', 'mad', 'hf', 'aniso', 'ctf', 'motion', 'df', 'astig', 'flags'),
@@ -1949,7 +1961,7 @@ class App:
 
     def quality_key(self):
         s = self.current
-        return (s.stack, s.stack_sig, s.angle_sig, len(s.mapping), self.xml_folder.get(), tuple(r.movie for r in s.mapping)) if self.mrc is not None and s is not None else None
+        return (s.stack, s.stack_sig, s.angle_sig, len(s.mapping), self.xml_folder.get(), tuple(r.movie for r in s.mapping), s.path.parent) if self.mrc is not None and s is not None else None
 
     def cancel_quality(self):
         for name in ('qc_job', 'qc_poll'):
@@ -1994,8 +2006,8 @@ class App:
         key = self.qc_target
         if self.qc_win is None or key is None or key != self.quality_key():
             return
-        path, sig, _, count, folder, movies = key
-        generation = self.qc_worker.request(path, sig, count, folder, movies, tuple(self.current.angles))
+        path, sig, _, count, folder, movies, star_dir = key
+        generation = self.qc_worker.request(path, sig, count, folder, movies, tuple(self.current.angles), star_dir)
         self.qc_title.set(f'{self.current.path.stem} — analysing {count} tilts in background…')
         self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
 
