@@ -19,7 +19,7 @@ from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.3.3'
+APP = 'Warp Tilt Curator v1.3.4'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -703,9 +703,9 @@ class App:
         ttk.Button(right, text='Save & Exit', command=self.save_and_exit).pack(fill='x', pady=(10, 3))
         bottom = ttk.Frame(self.root, padding=(12, 5, 12, 8))
         bottom.pack(fill='x')
-        ttk.Label(bottom, text='←/→ navigate   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan').pack(anchor='w')
+        ttk.Label(bottom, text='←/→ navigate tilts   •   Enter next series   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan').pack(anchor='w')
         ttk.Label(bottom, textvariable=self.status, wraplength=1100).pack(anchor='w', pady=(4, 0))
-        for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
+        for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<Return>', lambda: self.step_series(1)), ('<KP_Enter>', lambda: self.step_series(1)), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
             self.root.bind(key, lambda e, f=fn: self.shortcut(e, f))
 
     def tree(self, parent, cols, headings, widths, name, name_width):
