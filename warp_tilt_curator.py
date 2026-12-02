@@ -19,7 +19,7 @@ from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.3.2'
+APP = 'Warp Tilt Curator v1.3.3'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -700,6 +700,7 @@ class App:
         ttk.Button(right, text='Save current + next', command=self.save_next).pack(fill='x', pady=3)
         ttk.Button(right, text='Save current (Ctrl+S)', command=lambda: self.save(False)).pack(fill='x', pady=3)
         ttk.Button(right, text='Save all pending', command=lambda: self.save(True)).pack(fill='x', pady=3)
+        ttk.Button(right, text='Save & Exit', command=self.save_and_exit).pack(fill='x', pady=(10, 3))
         bottom = ttk.Frame(self.root, padding=(12, 5, 12, 8))
         bottom.pack(fill='x')
         ttk.Label(bottom, text='←/→ navigate   •   Space toggle   •   D reject & next   •   K keep & next   •   Mouse wheel zoom / drag pan').pack(anchor='w')
@@ -1227,7 +1228,7 @@ class App:
             self.montage = None
         self.montage_tiles = {}
 
-    def save(self, all_pending=False):
+    def save(self, all_pending=False, *, confirm=True):
         pending = self.dirty() if all_pending else ([self.current] if self.current and self.current.rejected else [])
         if not pending:
             self.status.set('No pending rejections to save.')
@@ -1239,7 +1240,7 @@ class App:
         except Exception as exc:
             messagebox.showerror(APP, str(exc), parent=self.root)
             return False
-        if not messagebox.askyesno(APP, f'Remove {count} tilt row(s) from {len(pending)} tomoSTAR file(s)?\n\nA unique backup will be created before each edit. Stacks and Warp XML files will not be modified.\n\nBefore further Warp processing, use fresh tilt-series metadata (see README).', parent=self.root):
+        if confirm and not messagebox.askyesno(APP, f'Remove {count} tilt row(s) from {len(pending)} tomoSTAR file(s)?\n\nA unique backup will be created before each edit. Stacks and Warp XML files will not be modified.\n\nBefore further Warp processing, use fresh tilt-series metadata (see README).', parent=self.root):
             return False
         done = []
         try:
@@ -1299,11 +1300,29 @@ class App:
         except Exception as exc:
             messagebox.showerror(APP, str(exc), parent=self.root)
 
+    def shutdown(self):
+        self.preloader.close()
+        self.close_stack()
+        self.root.destroy()
+
+    def save_and_exit(self):
+        # The explicitly labelled button is the user's confirmation to save.
+        if self.save(True, confirm=False):
+            self.shutdown()
+
     def close(self):
-        if self.discard_ok():
-            self.preloader.close()
-            self.close_stack()
-            self.root.destroy()
+        # Closing via the window manager still offers a deliberate discard.
+        if not self.dirty():
+            self.shutdown()
+            return
+        choice = messagebox.askyesnocancel(
+            APP, 'Save all pending tilt rejections before exiting?\n\n'
+                 'Yes: Save & Exit. No: Discard pending changes. Cancel: Keep working.',
+            parent=self.root)
+        if choice is True:
+            self.save_and_exit()
+        elif choice is False:
+            self.shutdown()
 
 
 def main():
