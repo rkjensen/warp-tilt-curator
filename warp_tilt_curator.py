@@ -22,7 +22,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.6.2'
+APP = 'Warp Tilt Curator v1.6.3'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -1739,6 +1739,25 @@ class App:
         self.info.set(f'{s.path.stem}   |   Slice {i + 1}/{len(s.mapping)}   |   {s.angles[i]:+.2f}°   |   {state.upper()}')
         self.details.set(f'{row.movie}\nCumulative dose: {row.dose:.2f} e⁻/Å²   |   {len(s.rejected)} pending removal(s)   |   {len(s.present)} currently in tomoSTAR')
         self.canvas.configure(highlightbackground={'Reject': '#e34b4b', 'Removed': '#909090', 'Keep': '#3d9465'}[state])
+        self.update_rejection_outline()
+
+    def update_rejection_outline(self):
+        """Overlay the displayed image only; never resample pixels for a state change."""
+        canvas = self.canvas
+        canvas.delete('rejection-outline')
+        s = self.current
+        if (self.mrc is None or s is None or
+                getattr(self, '_displayed_tilt', None) != (id(s), s.index) or
+                s.state(s.index) not in ('Reject', 'Removed')):
+            return
+        bounds = canvas.bbox('tilt-image')
+        if bounds is None:
+            return
+        x0, y0, x1, y1 = bounds
+        if x1 - x0 > 4 and y1 - y0 > 4:
+            canvas.create_rectangle(x0+2, y0+2, x1-2, y1-2,
+                                    outline='#ef4444', width=4,
+                                    tags=('rejection-outline',))
 
     def step(self, delta):
         if self.mrc is not None:
@@ -2124,7 +2143,10 @@ class App:
             pgm = pixels(arr[y:y + vh, x:x + vw], dw, dh, clip, self.invert.get(), fixed)
             self.photo = tk.PhotoImage(data=pgm, format='PPM')
             self.canvas.delete('all')
-            self.canvas.create_image((cw + 5) / 2, (ch + 5) / 2, image=self.photo)
+            self.canvas.create_image((cw + 5) / 2, (ch + 5) / 2, image=self.photo,
+                                     tags=('tilt-image',))
+            self._displayed_tilt = (id(self.current), self.current.index)
+            self.update_rejection_outline()
             self.canvas.create_text(10, 10, text=f'{self.zoom:.2f}× fit', fill='#ffffff', anchor='nw')
         except Exception as exc:
             self.canvas.delete('all')
