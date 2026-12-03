@@ -70,7 +70,17 @@ Tested under Linux/Xvfb with Python 3.13 and synthetic MRC stacks. In three alte
 
 ## Installation and launch
 
+First git clone the repository:
+
+```bash
+git clone https://github.com/rkjensen/warp-tilt-curator.git
+cd warp-tilt-curator
+```
+
+### Pip
+
 Python 3.10+ with Tk is required. From the extracted folder:
+With pip install as below
 
 ```bash
 python -m pip install -r requirements.txt
@@ -79,6 +89,9 @@ python warp_tilt_curator.py
 
 In an existing environment that already has NumPy, mrcfile and Tkinter, simply run the script. Check Tkinter with `python -m tkinter` (a small test window should appear). If absent on Linux, install the distribution's `python3-tk` / `python3-tkinter` package or use a Conda environment without requiring administrator access:
 
+
+### Conda
+With conda install as below:
 ```bash
 conda create -n warp-curator python=3.12 numpy mrcfile tk -c conda-forge
 conda activate warp-curator
