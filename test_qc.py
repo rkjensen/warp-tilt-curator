@@ -175,6 +175,50 @@ class QCGUITests(unittest.TestCase):
         self.assertIn('13/13', a.qc_title.get())
         self.assertFalse(a.current.rejected)
 
+    def test_rejection_outline_tracks_image_and_state(self):
+        a = self.app
+        c = a.canvas
+        a.show(2)
+        self.assertTrue(self.wait(lambda: a.render_job is None and c.bbox('tilt-image') is not None))
+        self.assertFalse(c.find_withtag('rejection-outline'))
+        photo = a.photo
+        a.mark(True)
+        self.assertIs(a.photo, photo)  # no image rendering needed for rejection
+
+        def check_outline():
+            ids = c.find_withtag('rejection-outline')
+            self.assertEqual(len(ids), 1)
+            x0, y0, x1, y1 = c.bbox('tilt-image')
+            self.assertEqual(c.coords(ids[0]), [x0+2, y0+2, x1-2, y1-2])
+            self.assertEqual(c.itemcget(ids[0], 'outline'), '#ef4444')
+            self.assertEqual(float(c.itemcget(ids[0], 'width')), 4.)
+
+        check_outline()
+        a.show(3)
+        self.assertFalse(c.find_withtag('rejection-outline'))
+        self.assertTrue(self.wait(lambda: a.render_job is None))
+        self.assertFalse(c.find_withtag('rejection-outline'))
+        a.show(2)
+        self.assertTrue(self.wait(lambda: a.render_job is None))
+        check_outline()
+        a.change_zoom(2.)
+        self.assertTrue(self.wait(lambda: a.render_job is None))
+        check_outline()
+        self.root.geometry('1000x700')
+        self.root.update()
+        self.assertTrue(self.wait(lambda: a.render_job is None))
+        check_outline()
+        a.mark(False)
+        self.assertFalse(c.find_withtag('rejection-outline'))
+        a.mark(True)
+        check_outline()
+        self.assertTrue(a.save(False, confirm=False))
+        self.assertEqual(a.current.state(2), 'Removed')
+        check_outline()
+        a.undo()
+        self.assertTrue(self.wait(lambda: a.render_job is None))
+        self.assertFalse(c.find_withtag('rejection-outline'))
+
     def test_search_filter_and_shortcuts(self):
         a=self.app
         self.root.focus_force(); a.canvas.focus_set(); self.root.update()
