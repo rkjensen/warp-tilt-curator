@@ -1,6 +1,10 @@
-# Warp Tilt Curator v1.6.2
+# Warp Tilt Curator v1.6.3
 
 A small desktop GUI for visually inspecting motion-corrected WarpTools `ts_stack` images and physically removing the corresponding rows from existing `.tomostar` files. No GPU, web server, Qt, matplotlib or STAR parsing dependency is required. The only pip dependencies are NumPy and mrcfile; Tkinter is the GUI (part of Python's standard library, although some Linux distributions package it separately).
+
+## New in v1.6.3
+
+- A 4-pixel red outline follows the displayed image in the main tilt viewer when the tilt is rejected or has already been removed from the tomoSTAR. It updates immediately on Keep/Reject and follows zoom and window resizing. The image data are unchanged; the outline is a separate native Tk canvas item.
 
 ## New in v1.6.2
 
