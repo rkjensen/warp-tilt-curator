@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import locale
+import sys
 import csv
 import warnings
 from dataclasses import dataclass
@@ -22,12 +24,12 @@ import time
 import tempfile
 import xml.etree.ElementTree as ET
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.8.0'
+APP = 'Warp Tilt Curator v1.8.1'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -1249,11 +1251,68 @@ def pixels(image, width, height, clip=1., invert=False, fixed=None):
     return f'P5\n{width} {height}\n255\n'.encode() + arr.tobytes()
 
 
+def ui_text(text, ascii_mode=False):
+    """ASCII fallback for scientific labels, never for movie names or file paths."""
+    if not ascii_mode:
+        return text
+    return text.translate(str.maketrans({'°': ' deg', 'Å': 'A', '²': '^2', 'µ': 'u', '⁻': '-'}))
+
+
+def configure_fonts(root, classic=False):
+    """Use actual Tk named fonts, not a font-family tuple named TkDefaultFont."""
+    default = tkfont.nametofont('TkDefaultFont', root=root)
+    available = {name.casefold(): name for name in tkfont.families(root)}
+    preferences = (('Segoe UI', 'Arial') if sys.platform.startswith('win') else
+                   ('Helvetica Neue', 'Helvetica') if sys.platform == 'darwin' else
+                   ('DejaVu Sans', 'Liberation Sans', 'Noto Sans', 'Ubuntu'))
+    family = next((available[n.casefold()] for n in preferences if n.casefold() in available),
+                  default.actual('family'))
+    if not classic:
+        for name in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont', 'TkHeadingFont',
+                     'TkCaptionFont', 'TkSmallCaptionFont', 'TkIconFont', 'TkTooltipFont'):
+            if name in tkfont.names(root):
+                tkfont.nametofont(name, root=root).configure(family=family)
+    else:
+        family = default.actual('family')
+    root._curator_fonts = {key: tkfont.Font(root=root, family=family, size=size, weight=weight)
+                           for key, size, weight in (('title', 15, 'bold'), ('section', 10, 'bold'),
+                           ('heading', 9, 'bold'), ('small', 7, 'normal'), ('caption', 9, 'normal'))}
+    return root._curator_fonts
+
+
+def diagnostics():
+    print('Warp Tilt Curator:', APP)
+    print('Python:', sys.version.split()[0], 'Executable:', sys.executable)
+    print('Platform:', sys.platform)
+    print('Locale:', locale.setlocale(locale.LC_CTYPE))
+    print('Preferred encoding:', locale.getpreferredencoding(False))
+    print('Filesystem encoding:', sys.getfilesystemencoding())
+    for key in ('LANG', 'LC_ALL', 'LC_CTYPE', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_SESSION_TYPE'):
+        print(f'{key}: {os.environ.get(key, "(unset)")}')
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print('Tk display unavailable:', exc)
+        return
+    root.withdraw()
+    try:
+        print('Tcl:', root.tk.call('info', 'patchlevel'), 'Tk:', root.tk.call('package', 'provide', 'Tk'))
+        print('Tcl system encoding:', root.tk.call('encoding', 'system'))
+        print('Window system:', root.tk.call('tk', 'windowingsystem'), 'Scaling:', root.tk.call('tk', 'scaling'))
+        print('Original default font:', tkfont.nametofont('TkDefaultFont', root=root).actual())
+        configure_fonts(root)
+        print('Selected default font:', tkfont.nametofont('TkDefaultFont', root=root).actual())
+        print('Selected heading font:', root._curator_fonts['heading'].actual())
+    finally:
+        root.destroy()
+
+
 def configure_appearance(root, classic=False):
     """Set native Tk styles once; no custom drawing or runtime theme work."""
+    fonts = configure_fonts(root, classic)
     style = ttk.Style(root)
     style.configure('Treeview', rowheight=25)
-    style.configure('Title.TLabel', font=('TkDefaultFont', 15, 'bold'))
+    style.configure('Title.TLabel', font=fonts['title'])
     if classic or 'clam' not in style.theme_names():
         return
     style.theme_use('clam')
@@ -1262,11 +1321,11 @@ def configure_appearance(root, classic=False):
     root.configure(background=bg)
     style.configure('.', background=bg, foreground=ink, bordercolor=border,
                     lightcolor=surface, darkcolor=border, troughcolor='#e2e8f0')
-    style.configure('Title.TLabel', font=('TkDefaultFont', 15, 'bold'), foreground=ink)
-    style.configure('Section.TLabel', font=('TkDefaultFont', 10, 'bold'), foreground=ink)
+    style.configure('Title.TLabel', font=fonts['title'], foreground=ink)
+    style.configure('Section.TLabel', font=fonts['section'], foreground=ink)
     style.configure('Muted.TLabel', foreground=muted)
     style.configure('Summary.TLabel', foreground=accent, background='#e3edf5',
-                    padding=(9, 4), font=('TkDefaultFont', 9, 'bold'))
+                    padding=(9, 4), font=fonts['heading'])
     style.configure('TSeparator', background=border)
     style.configure('TButton', background=surface, padding=(7, 4), relief='flat', borderwidth=1)
     style.map('TButton', background=[('disabled', bg), ('pressed', '#dbe6f2'), ('active', '#e6eef7')],
@@ -1291,7 +1350,7 @@ def configure_appearance(root, classic=False):
     style.map('Treeview', background=[('selected', '#dceafa')],
               foreground=[('selected', '#183e66')])
     style.configure('Treeview.Heading', background='#e9eef3', foreground=ink,
-                    font=('TkDefaultFont', 9, 'bold'), padding=(5, 4), relief='flat')
+                    font=fonts['heading'], padding=(5, 4), relief='flat')
     style.map('Treeview.Heading', background=[('active', '#d7e2ee')])
     style.configure('Vertical.TScrollbar', arrowsize=11, background='#cbd5e1',
                     troughcolor='#e8eef5', borderwidth=0)
@@ -1386,8 +1445,9 @@ def export_history(folder,path):
 
 
 class App:
-    def __init__(self, root, tomostar='', tiltstack='', classic=False, restore_last=False):
+    def __init__(self, root, tomostar='', tiltstack='', classic=False, restore_last=False, ascii_mode=False):
         self.root = root
+        self.ascii_mode = ascii_mode
         self.last_path = Path.home() / '.warp_tilt_curator_last.json' if restore_last else None
         if self.last_path and not tomostar and not tiltstack:
             try:
@@ -1496,7 +1556,7 @@ class App:
         for row, name, var in [(1, 'TomoSTAR folder', self.stars), (2, 'Tiltstack folder', self.stacks)]:
             ttk.Label(top, text=name).grid(row=row, column=0, sticky='w', padx=(0, 8), pady=2)
             ttk.Entry(top, textvariable=var).grid(row=row, column=1, columnspan=2, sticky='ew', pady=2)
-            ttk.Button(top, text='Browse…', command=lambda v=var: self.choose(v)).grid(row=row, column=3, sticky='ew', padx=(6, 0), pady=2)
+            ttk.Button(top, text='Browse...', command=lambda v=var: self.choose(v)).grid(row=row, column=3, sticky='ew', padx=(6, 0), pady=2)
         ttk.Button(top, text='Load / reload folders', command=self.load_folders, style=accent).grid(row=1, column=4, rowspan=2, sticky='ns', padx=(8, 0))
         top.columnconfigure(2, weight=1)
         body = ttk.Panedwindow(self.root, orient='horizontal')
@@ -1546,8 +1606,8 @@ class App:
         row.pack(fill='x', pady=5)
         ttk.Button(row, text='Previous', command=lambda: self.step_series(-1)).pack(side='left', expand=True, fill='x')
         ttk.Button(row, text='Next', command=lambda: self.step_series(1)).pack(side='left', expand=True, fill='x', padx=(4, 0))
-        ttk.Button(left, text='Restore backup…', command=self.restore).pack(fill='x', pady=3)
-        ttk.Button(left, text='Restore deleted series…', command=self.restore_deleted).pack(fill='x', pady=3)
+        ttk.Button(left, text='Restore backup...', command=self.restore).pack(fill='x', pady=3)
+        ttk.Button(left, text='Restore deleted series...', command=self.restore_deleted).pack(fill='x', pady=3)
         ttk.Label(middle, textvariable=self.info, style=section, wraplength=600).pack(anchor='w', pady=(0, 5))
         self.canvas = tk.Canvas(middle, bg='#14171c', highlightthickness=2, highlightbackground='#505761')
         self.canvas.pack(fill='both', expand=True)
@@ -1560,7 +1620,7 @@ class App:
         self.canvas.bind('<Double-Button-1>', lambda e: self.reset_zoom())
         controls = ttk.Frame(middle)
         controls.pack(fill='x', pady=5)
-        ttk.Button(controls, text='−', width=3, command=lambda: self.change_zoom(.8)).pack(side='left')
+        ttk.Button(controls, text='-', width=3, command=lambda: self.change_zoom(.8)).pack(side='left')
         ttk.Button(controls, text='+', width=3, command=lambda: self.change_zoom(1.25)).pack(side='left')
         ttk.Button(controls, text='Fit', width=5, command=self.reset_zoom).pack(side='left', padx=4)
         ttk.Label(controls, text='Clip %').pack(side='left', padx=(5, 0))
@@ -1574,7 +1634,7 @@ class App:
         ttk.Label(middle, textvariable=self.details, style=muted, wraplength=700).pack(anchor='w', pady=(0, 4))
         nav = ttk.Frame(middle)
         nav.pack(fill='x', pady=(0, 4))
-        for txt, fn in [('◀ Previous tilt', lambda: self.step(-1)), ('Reject [D]', lambda: self.mark(True, True)), ('Keep [K]', lambda: self.mark(False, True)), ('Next tilt ▶', lambda: self.step(1))]:
+        for txt, fn in [('Previous tilt', lambda: self.step(-1)), ('Reject [D]', lambda: self.mark(True, True)), ('Keep [K]', lambda: self.mark(False, True)), ('Next tilt', lambda: self.step(1))]:
             ttk.Button(nav, text=txt, command=fn, style=('TButton' if self.classic else {'Reject [D]': 'Reject.TButton', 'Keep [K]': 'Keep.TButton'}.get(txt, 'TButton'))).pack(side='left', fill='x', expand=True, padx=2)
         ttk.Label(right, text='Stack slices', style=section).pack(anchor='w', pady=(0, 5))
         self.tilt_tree = self.tree(right, ('angle', 'state', 'dose'), ('Angle °', 'State', 'Dose'), (65, 75, 58), name='Slice', name_width=45)
@@ -1586,13 +1646,13 @@ class App:
         extras = ttk.Frame(right)
         extras.pack(fill='x', pady=(4, 0))
         ttk.Button(extras, text='FFT [F]', command=self.toggle_fft).pack(side='left', fill='x', expand=True)
-        ttk.Button(extras, text='Quality…', command=self.open_quality).pack(side='left', fill='x', expand=True, padx=(4, 0))
-        ttk.Button(right, text='Dataset QC…', command=self.open_dataset_qc).pack(fill='x', pady=(4, 0))
+        ttk.Button(extras, text='Quality...', command=self.open_quality).pack(side='left', fill='x', expand=True, padx=(4, 0))
+        ttk.Button(right, text='Dataset QC...', command=self.open_dataset_qc).pack(fill='x', pady=(4, 0))
         tools=ttk.Frame(right); tools.pack(fill='x',pady=(4,0))
-        ttk.Button(tools,text='Batch…',command=self.open_batch).pack(side='left',fill='x',expand=True)
-        ttk.Button(tools,text='Export…',command=self.export_dialog).pack(side='left',fill='x',expand=True,padx=(4,0))
+        ttk.Button(tools,text='Batch...',command=self.open_batch).pack(side='left',fill='x',expand=True)
+        ttk.Button(tools,text='Export...',command=self.export_dialog).pack(side='left',fill='x',expand=True,padx=(4,0))
         ttk.Button(right, text='Next flagged tilt [N]', command=self.next_flagged).pack(fill='x', pady=(4, 0))
-        ttk.Button(right, text='Angular cutoff…', command=self.cutoff_dialog).pack(fill='x', pady=(4, 0))
+        ttk.Button(right, text='Angular cutoff...', command=self.cutoff_dialog).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Clear pending rejects', command=self.clear_rejected).pack(fill='x', pady=4)
         if not self.classic:
             ttk.Separator(right, orient='horizontal').pack(fill='x', pady=(2, 1))
@@ -1603,14 +1663,17 @@ class App:
         ttk.Button(right, text='Save & Exit', command=self.save_and_exit, style=accent).pack(fill='x', pady=(10, 3))
         bottom = ttk.Frame(self.root, padding=(12, 5, 12, 8))
         bottom.pack(side='bottom', fill='x')
-        ttk.Label(bottom, text='←/→ Tilts  •  Enter Next series  •  Shift+Enter Review & next  •  F FFT  •  N Flagged  •  Home 0°  •  Backspace Previous series\n'
-                               'Space Toggle  •  D Reject & next  •  K Keep & next  •  Wheel Zoom  •  Drag Pan',
+        ttk.Label(bottom, text=self.ui('Left/Right Tilts  |  Enter Next series  |  Shift+Enter Review & next  |  F FFT  |  N Flagged  |  Home 0°  |  Backspace Previous series\n'
+                               'Space Toggle  |  D Reject & next  |  K Keep & next  |  Wheel Zoom  |  Drag Pan'),
                   style=muted, wraplength=820).pack(anchor='w')
         ttk.Label(bottom, textvariable=self.status, style=muted, wraplength=820).pack(anchor='w', pady=(4, 0))
         body.pack(fill='both', expand=True, padx=12, pady=(0, 6))
         for key, fn in [('<Left>', lambda: self.step(-1)), ('<Right>', lambda: self.step(1)), ('<Return>', lambda: self.step_series(1)), ('<KP_Enter>', lambda: self.step_series(1)), ('<Shift-Return>', self.save_next), ('<Shift-KP_Enter>', self.save_next), ('<Key-f>', self.toggle_fft), ('<Key-n>', self.next_flagged), ('<Home>', self.jump_zero), ('<BackSpace>', lambda: self.step_series(-1)), ('<space>', self.toggle), ('<Key-d>', lambda: self.mark(True, True)), ('<Key-k>', lambda: self.mark(False, True)), ('<Control-z>', self.undo), ('<Control-s>', lambda: self.save(False)), ('<Control-Shift-S>', lambda: self.save(True))]:
             self.root.bind(key, lambda e, f=fn: self.shortcut(e, f))
         self.root.bind('<Control-f>', self.focus_search)
+
+    def ui(self, text):
+        return ui_text(text, self.ascii_mode)
 
     def tree(self, parent, cols, headings, widths, name, name_width):
         frame = ttk.Frame(parent)
@@ -1619,7 +1682,7 @@ class App:
         tree.heading('#0', text=name)
         tree.column('#0', width=name_width, minwidth=40, stretch=True)
         for col, heading, width in zip(cols, headings, widths):
-            tree.heading(col, text=heading)
+            tree.heading(col, text=self.ui(heading))
             tree.column(col, width=width, minwidth=40, anchor='center', stretch=False)
         scroll = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -2258,8 +2321,8 @@ class App:
         i = s.index
         row = s.mapping[i]
         state = s.state(i)
-        self.info.set(f'{s.path.stem}   |   Slice {i + 1}/{len(s.mapping)}   |   {s.angles[i]:+.2f}°   |   {state.upper()}')
-        self.details.set(f'{row.movie}\nCumulative dose: {row.dose:.2f} e⁻/Å²   |   {len(s.rejected)} pending removal(s)   |   {len(s.present)} currently in tomoSTAR')
+        self.info.set(f'{s.path.stem}   |   Slice {i + 1}/{len(s.mapping)}   |   ' + self.ui(f'{s.angles[i]:+.2f}°   |   {state.upper()}'))
+        self.details.set(f'{row.movie}\n' + self.ui(f'Cumulative dose: {row.dose:.2f} e⁻/Å²   |   {len(s.rejected)} pending removal(s)   |   {len(s.present)} currently in tomoSTAR'))
         self.canvas.configure(highlightbackground={'Reject': '#e34b4b', 'Removed': '#909090', 'Keep': '#3d9465'}[state])
         self.update_rejection_outline()
 
@@ -2331,7 +2394,7 @@ class App:
         if self.mrc is None or s is None or not s.mapping:
             if self.coverage_key != ('empty', w):
                 c.delete('all')
-                c.create_text(w/2, 22, text='Angular coverage — no validated series', fill='#cbd5e1')
+                c.create_text(w/2, 22, text='Angular coverage - no validated series', fill='#cbd5e1')
                 self.coverage_key = ('empty', w)
             return
         key = (id(s), w, tuple(s.angles), frozenset(s.present), frozenset(s.rejected))
@@ -2341,11 +2404,11 @@ class App:
         c.delete('all')
         present, rejected = s.present, s.rejected
         kept, gap, unrepresented = angular_summary(s)
-        span = f'{kept[0]:+.1f}° … {kept[-1]:+.1f}°' if kept else 'none'
-        gap_text = f'{gap:.1f}°' if len(kept) >= 2 else '—'
-        suffix = f' • {unrepresented} not in stack' if unrepresented else ''
+        span = f'{kept[0]:+.1f}° ... {kept[-1]:+.1f}°' if kept else 'none'
+        gap_text = f'{gap:.1f}°' if len(kept) >= 2 else '-'
+        suffix = f' | {unrepresented} not in stack' if unrepresented else ''
         c.create_text(8, 3, anchor='nw', fill='#f1f5f9',
-                      text=f'{len(kept)}/{len(s.angles)} stack tilts retained   |   {span}   |   max gap {gap_text}{suffix}')
+                      text=self.ui(f'{len(kept)}/{len(s.angles)} stack tilts retained   |   {span}   |   max gap {gap_text}{suffix}'))
         extent = max(60., max(abs(a) for a in s.angles))
         left, right = 18, max(19, w-18)
         def x(a):
@@ -2355,14 +2418,14 @@ class App:
             color = '#8291a1' if row.movie not in present else '#ed7676' if row.movie in rejected else '#62c4a0'
             c.create_line(x(a), 21, x(a), 35, fill=color, width=3)
         for a in (-extent, 0, extent):
-            c.create_text(x(a), 37, anchor='n', text=f'{a:g}°', fill='#cbd5e1', font=('TkDefaultFont', 7))
+            c.create_text(x(a), 37, anchor='n', text=self.ui(f'{a:g}°'), fill='#cbd5e1', font=self.root._curator_fonts['small'])
 
     def apply_cutoff(self, lower, upper):
         s = self.current
         if self.mrc is None or s is None:
             return 0
         if not (math.isfinite(lower) and math.isfinite(upper) and lower <= upper):
-            raise ReviewError('Enter a finite lower and upper angle, with lower ≤ upper.')
+            raise ReviewError('Enter a finite lower and upper angle, with lower <= upper.')
         s.validate()
         present = s.present
         movies = tuple(row.movie for a, row in zip(s.angles, s.mapping)
@@ -2375,7 +2438,7 @@ class App:
         self.set_reviewed(s, False)
         self.refresh_tilts()
         self.update_info()
-        self.status.set(f'Marked {len(movies)} tilt(s) outside [{lower:g}, {upper:g}]°. Undo with Ctrl+Z; Save to commit.')
+        self.status.set(self.ui(f'Marked {len(movies)} tilt(s) outside [{lower:g}, {upper:g}]°. Undo with Ctrl+Z; Save to commit.'))
         return len(movies)
 
     def cutoff_dialog(self):
@@ -2411,8 +2474,8 @@ class App:
         self.fft_canvas = tk.Canvas(win, background='#14171c', highlightthickness=0)
         self.fft_canvas.pack(fill='both', expand=True, padx=8, pady=4)
         self.fft_canvas.bind('<Configure>', lambda e: self.schedule_fft())
-        ttk.Label(win, text='Log power • Hann window • central native-pixel crop ≤512²\n'
-                            'Frequencies are relative to the input stack sampling.', padding=8).pack(anchor='w')
+        ttk.Label(win, text=self.ui('Log power | Hann window | central native-pixel crop <=512²\n'
+                            'Frequencies are relative to the input stack sampling.'), padding=8).pack(anchor='w')
         self.schedule_fft()
 
     def schedule_fft(self):
@@ -2438,7 +2501,7 @@ class App:
             pgm = pixels(a, side, side, 1., False)
             self.fft_photo = tk.PhotoImage(data=pgm, format='PPM')
             c.create_image(c.winfo_width()/2, c.winfo_height()/2, image=self.fft_photo)
-            self.fft_title.set(f'{s.path.stem} | {s.angles[s.index]:+.2f}° | {a.shape[0]} × {a.shape[1]} pixels')
+            self.fft_title.set(f'{s.path.stem} | ' + self.ui(f'{s.angles[s.index]:+.2f}° | {a.shape[0]} x {a.shape[1]} pixels'))
         except Exception as exc:
             self.fft_title.set(f'FFT unavailable: {exc}')
 
@@ -2472,12 +2535,12 @@ class App:
         controls.pack(fill='x')
         source = ttk.Frame(controls)
         source.pack(fill='x', pady=(0, 4))
-        ttk.Label(source, text='XML: automatic • Optional fallback:').pack(side='left', padx=(0, 8))
+        ttk.Label(source, text='XML: automatic | Optional fallback:').pack(side='left', padx=(0, 8))
         ttk.Label(source, textvariable=self.xml_folder, wraplength=440,
                   style=('TLabel' if self.classic else 'Muted.TLabel')).pack(side='left', fill='x', expand=True)
         actions = ttk.Frame(controls)
         actions.pack(fill='x')
-        ttk.Button(actions, text='Browse…', command=self.choose_xml).pack(side='left', padx=(0, 4))
+        ttk.Button(actions, text='Browse...', command=self.choose_xml).pack(side='left', padx=(0, 4))
         ttk.Button(actions, text='Clear fallback', command=lambda: self.set_xml_folder('')).pack(side='left')
         ttk.Button(actions, text='Next flagged [N]', command=self.next_flagged,
                    style=('TButton' if self.classic else 'Review.TButton')).pack(side='right')
@@ -2563,7 +2626,7 @@ class App:
             c.create_line(65,y,w-16,y,fill='#e1e6eb')
             c.create_text(60,y,text=f'{v:.3g}',anchor='e',fill='#475569')
         c.create_text(65,h-12,text=f'{lo:.3g}',anchor='w'); c.create_text(w-16,h-12,text=f'{hi:.3g}',anchor='e')
-        c.create_text(w/2,h-12,text='Accumulated dose (e⁻/Å²)' if dose else 'Tilt angle (°)')
+        c.create_text(w/2,h-12,text=self.ui('Accumulated dose (e⁻/Å²)' if dose else 'Tilt angle (°)'))
         for i,x,y in points:
             px=65+(x-lo)/(hi-lo)*(w-81); py=h-26-(y-low)/(high-low)*(h-36)
             self.plot_points.append((px,py,i))
@@ -2597,7 +2660,7 @@ class App:
         ttk.Entry(controls,textvariable=self.batch_upper,width=7).pack(side='left')
         self.batch_scope=tk.BooleanVar(value=True)
         ttk.Checkbutton(frame,text='Only series matching the main search/review filter',variable=self.batch_scope).pack(anchor='w')
-        ttk.Label(frame,text='Units: angle °, dose e⁻/Å², CTF Å, motion Å/frame. Missing QC is never rejected.').pack(anchor='w')
+        ttk.Label(frame,text=self.ui('Units: angle °, dose e⁻/Å², CTF Å, motion Å/frame. Missing QC is never rejected.')).pack(anchor='w')
         actions=ttk.Frame(frame); actions.pack(fill='x',pady=5)
         ttk.Button(actions,text='Preview',command=self.start_batch).pack(side='left')
         ttk.Button(actions,text='Cancel / close',command=self.close_batch).pack(side='right')
@@ -2622,7 +2685,7 @@ class App:
         folder=self.batch_folder=self.xml_folder.get(); start=self.start_at_lowest_dose.get()
         self.batch_settings=(self.batch_criterion.get(),self.batch_lower.get(),self.batch_upper.get(),self.batch_scope.get())
         self.batch_plans=None; self.batch_apply.state(['disabled']); self.batch_tree.delete(*self.batch_tree.get_children())
-        self.batch_status.set(f'Previewing {len(snapshots)} series…')
+        self.batch_status.set(f'Previewing {len(snapshots)} series...')
         def work():
             try: result=batch_preview(snapshots,criterion,lower,upper,folder,start,stop,lambda n:results.put(('progress',n)))
             except Exception as exc: results.put(('error',str(exc))); return
@@ -2641,13 +2704,13 @@ class App:
                 if result is None: return
                 self.batch_plans=result
                 for r in result:
-                    span=r['span']; label=f'{span[0]:g}…{span[1]:g}' if span else '—'
-                    self.batch_tree.insert('','end',text=r['path'].stem,values=(len(r['movies']),r['remaining'],label,f'{r["gap"]:g}' if r['gap'] is not None else '—',r['missing'],r['error'] or 'OK'))
+                    span=r['span']; label=f'{span[0]:g}...{span[1]:g}' if span else '-'
+                    self.batch_tree.insert('','end',text=r['path'].stem,values=(len(r['movies']),r['remaining'],label,f'{r["gap"]:g}' if r['gap'] is not None else '-',r['missing'],r['error'] or 'OK'))
                 count=sum(len(r['movies']) for r in result); skipped=sum(bool(r['error']) for r in result)
                 self.batch_status.set(f'{count} new pending tilts in {sum(bool(r["movies"]) for r in result)} series; {skipped} skipped. Inspect coverage before applying. Preview is a snapshot.')
                 if count: self.batch_apply.state(['!disabled'])
                 return
-            self.batch_status.set(f'Previewing {result}/{total} series…')
+            self.batch_status.set(f'Previewing {result}/{total} series...')
         self.batch_job=self.root.after(100,lambda:self.poll_batch(total))
 
     def apply_batch(self):
@@ -2725,7 +2788,7 @@ class App:
         if not self.series:
             self.status.set('Load a dataset first.'); return
         win = self.dataset_win = tk.Toplevel(self.root)
-        win.title('Dataset QC — Warp XML only'); win.geometry('970x520')
+        win.title('Dataset QC - Warp XML only'); win.geometry('970x520')
         win.protocol('WM_DELETE_WINDOW',self.close_dataset_qc)
         self.dataset_title=tk.StringVar(value='')
         ttk.Label(win,textvariable=self.dataset_title,padding=8,wraplength=900).pack(fill='x')
@@ -2733,7 +2796,7 @@ class App:
         ttk.Button(toolbar,text='Scan / refresh',command=self.start_dataset_qc).pack(side='left')
         ttk.Button(toolbar,text='Cancel scan',command=self.cancel_dataset_qc).pack(side='left',padx=4)
         ttk.Button(toolbar,text='Open series',command=self.open_dataset_selection).pack(side='right')
-        ttk.Button(toolbar,text='XML fallback…',command=self.choose_dataset_xml).pack(side='right',padx=4)
+        ttk.Button(toolbar,text='XML fallback...',command=self.choose_dataset_xml).pack(side='right',padx=4)
         self.dataset_tree=self.tree(win,('count','matched','ctf','motion','df','astig','flags'),('Tilts','XML','CTF Å','Motion Å/frame','Defocus µm','Astig. µm','Series flags'),(55,70,75,105,90,90,160),'Series',130)
         self.dataset_tree.bind('<Double-Button-1>',lambda e:self.open_dataset_selection())
         self.dataset_tree.tag_configure('Flagged',foreground='#b45309')
@@ -2757,7 +2820,7 @@ class App:
             rows=scan_dataset(paths,folder,stop,lambda n:results.put(('progress',n)))
             results.put(('done',rows))
         threading.Thread(target=work,daemon=True).start()
-        self.dataset_title.set(f'Scanning 0/{len(paths)} series…')
+        self.dataset_title.set(f'Scanning 0/{len(paths)} series...')
         self.dataset_job=self.root.after(100,lambda:self.poll_dataset_qc(len(paths)))
 
     def poll_dataset_qc(self,total):
@@ -2772,9 +2835,9 @@ class App:
                     self.dataset_rows=value
                     self.qc_sort_rows={r['path']:r for r in value}; self.qc_sort_order=None
                     self.display_dataset_qc(); self.sort_main_qc() if self.sort_var.get()!='Name' else None
-                    self.dataset_title.set(f'{len(value)} series • {sum(bool(r["flags"]) for r in value)} flagged • On-disk rows only; refresh after edits. Double-click to inspect.')
+                    self.dataset_title.set(f'{len(value)} series | {sum(bool(r["flags"]) for r in value)} flagged | On-disk rows only; refresh after edits. Double-click to inspect.')
                 return
-            self.dataset_title.set(f'Scanning {value}/{total} series…')
+            self.dataset_title.set(f'Scanning {value}/{total} series...')
         self.dataset_job=self.root.after(100,lambda:self.poll_dataset_qc(total))
 
     def sort_dataset_qc(self,col):
@@ -2793,7 +2856,7 @@ class App:
         self.dataset_tree.delete(*self.dataset_tree.get_children()); self.dataset_paths={}
         for i,r in enumerate(rows):
             self.dataset_paths[str(i)]=r['path']
-            self.dataset_tree.insert('','end',iid=str(i),text=Path(r['path']).stem,values=(r['count'],f'{r["matched"]}/{r["count"]}',*('—' if v is None else f'{v:.3g}' for v in r['medians']),r['error'] or ', '.join(r['flags'])),tags=('Flagged',) if r['flags'] else ())
+            self.dataset_tree.insert('','end',iid=str(i),text=Path(r['path']).stem,values=(r['count'],f'{r["matched"]}/{r["count"]}',*('-' if v is None else f'{v:.3g}' for v in r['medians']),r['error'] or ', '.join(r['flags'])),tags=('Flagged',) if r['flags'] else ())
 
     def open_dataset_selection(self):
         selection=self.dataset_tree.selection()
@@ -2892,7 +2955,7 @@ class App:
             return
         self.qc_target = key
         # Revalidate XML signatures in the worker, even for an in-memory result.
-        self.qc_title.set(f'{self.current.path.stem} — analysis queued…')
+        self.qc_title.set(f'{self.current.path.stem} - analysis queued...')
         self.qc_job = self.root.after(350, self.start_quality)
 
     def start_quality(self,cached_values=None):
@@ -2903,7 +2966,7 @@ class App:
         path, sig, _, count, folder, movies, star_dir = key
         generation = self.qc_worker.request(path, sig, count, folder, movies, tuple(self.current.angles), star_dir,
                                             tuple(r.dose for r in self.current.mapping) if self.dose_aware.get() else (), self.qc_threshold, cached_values)
-        self.qc_title.set(f'{self.current.path.stem} — analysing {count} tilts in background…')
+        self.qc_title.set(f'{self.current.path.stem} - analysing {count} tilts in background...')
         self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
 
     def poll_quality(self, generation, key):
@@ -2935,13 +2998,13 @@ class App:
         self.draw_quality_plot()
         self.qc_tree.delete(*self.qc_tree.get_children())
         for i, metrics in enumerate(values):
-            formatted = tuple('—' if v is None or not math.isfinite(v) else f'{v:.4g}' for v in metrics)
+            formatted = tuple('-' if v is None or not math.isfinite(v) else f'{v:.4g}' for v in metrics)
             names = self.qc_flags[i]
             self.qc_tree.insert('', 'end', iid=str(i), text=str(i+1),
                                 values=(f'{s.angles[i]:+.2f}', f'{s.mapping[i].dose:.2f}', *formatted, ', '.join(names)),
                                 tags=('Flagged',) if names else ())
         matched = sum(any(v is not None for v in row[4:8]) for row in values)
-        self.qc_title.set(f'{s.path.stem} — {len(values)} tilts analysed, {sum(bool(f) for f in self.qc_flags)} flagged; '
+        self.qc_title.set(f'{s.path.stem} - {len(values)} tilts analysed, {sum(bool(f) for f in self.qc_flags)} flagged; '
                           f'Warp metrics available for {matched}/{len(values)}. Heuristic, not automatic rejection.')
         self.refresh_tilts()
 
@@ -3022,7 +3085,7 @@ class App:
             self._displayed_tilt = (id(self.current), self.current.index)
             self.update_rejection_outline()
             self.canvas.delete('zoom-label')
-            self.canvas.create_text(10, 10, text=f'{self.zoom:.2f}× fit', fill='#ffffff', anchor='nw', tags=('zoom-label',))
+            self.canvas.create_text(10, 10, text=f'{self.zoom:.2f}x fit', fill='#ffffff', anchor='nw', tags=('zoom-label',))
         except Exception as exc:
             self.canvas.delete('all')
             self.canvas.create_text(15, 15, text=f'Image display failed: {exc}', fill='white', anchor='nw', width=max(250, self.canvas.winfo_width() - 30))
@@ -3072,10 +3135,10 @@ class App:
             self.montage.lift()
             return
         win = self.montage = tk.Toplevel(self.root)
-        win.title('Montage — ' + self.current.path.stem)
+        win.title('Montage - ' + self.current.path.stem)
         win.geometry('920x650')
         win.protocol('WM_DELETE_WINDOW', self.close_montage)
-        ttk.Label(win, text='Click to inspect • Right-click to toggle rejection • Red = pending, grey = already removed', padding=8).pack(anchor='w')
+        ttk.Label(win, text='Click to inspect | Right-click to toggle rejection | Red = pending, grey = already removed', padding=8).pack(anchor='w')
         frame = ttk.Frame(win)
         frame.pack(fill='both', expand=True)
         cv = tk.Canvas(frame, background='#20242b', highlightthickness=0)
@@ -3115,7 +3178,7 @@ class App:
                 label = tk.Label(cell, image=photo, bg='#14171c', width=138, height=102)
                 label.image = photo
                 label.pack()
-                caption = tk.Label(cell, fg='white', bg='#31404b', font=('TkDefaultFont', 9))
+                caption = tk.Label(cell, fg='white', bg='#31404b', font=self.root._curator_fonts['caption'])
                 caption.pack(fill='x')
                 for widget in (label, caption):
                     widget.bind('<Button-1>', lambda e, j=i: self.show(j))
@@ -3135,7 +3198,7 @@ class App:
             state = self.current.state(i)
             color = {'Keep': '#31404b', 'Reject': '#a52e38', 'Removed': '#62666b'}[state]
             cell.configure(bg=color)
-            caption.configure(bg=color, text=f'{i + 1:02d}   {self.current.angles[i]:+.2f}°   {state}')
+            caption.configure(bg=color, text=self.ui(f'{i + 1:02d}   {self.current.angles[i]:+.2f}°   {state}'))
 
     def close_montage(self):
         if self.montage_job is not None:
@@ -3275,9 +3338,14 @@ def main():
     parser.add_argument('--tiltstack', default='', help='Warp ts_stack output folder')
     parser.add_argument('--classic', action='store_true', help='Use the original native Tk appearance')
     parser.add_argument('--no-restore', action='store_true', help='Do not reopen last-used folders automatically')
+    parser.add_argument('--ascii', action='store_true', help='Use ASCII scientific labels and units')
+    parser.add_argument('--diagnostics', action='store_true', help='Print locale, Tk and font information and exit')
     args = parser.parse_args()
+    if args.diagnostics:
+        diagnostics()
+        return
     root = tk.Tk()
-    App(root, args.tomostar, args.tiltstack, classic=args.classic, restore_last=not args.no_restore)
+    App(root, args.tomostar, args.tiltstack, classic=args.classic, restore_last=not args.no_restore, ascii_mode=args.ascii)
     root.mainloop()
 
 
