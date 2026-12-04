@@ -10,6 +10,10 @@ Open the original `ts_stack` output, step through the tilts, and mark bad images
 
 *The red outline marks a rejected tilt. Screenshot from v1.6.3 using synthetic example data.*
 
+## New in v1.7.0
+
+Dataset-wide XML-only QC, sortable series statistics, interactive angle/dose plots, sustained-outlier detection, and bounded image/contrast and persistent QC/thumbnail caches. See [v1.7 release notes and benchmark](V1.7.md). All existing functionality remains available.
+
 ## Quick start
 
 Requires **Python 3.10+ with Tk**. NumPy and mrcfile are the only pip dependencies. No GPU or server is needed.
@@ -104,7 +108,7 @@ Start from the edited tomoSTAR files in a **fresh tilt-series processing directo
 ## Testing and reference
 
 ```bash
-xvfb-run -a python -m unittest -v test_curator test_gui test_workflow test_qc
+xvfb-run -a python -m unittest -v test_curator test_gui test_workflow test_qc test_v17
 ```
 
 In a graphical session, run the same command without `xvfb-run -a`. Tests use synthetic stacks; Linux testing does not establish Windows, macOS, or remote-display performance. The parser is for ordinary single-loop Warp tomoSTAR files, not arbitrary STAR dialects.

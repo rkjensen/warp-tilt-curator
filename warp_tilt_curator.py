@@ -14,6 +14,8 @@ from collections import OrderedDict, Counter
 import os
 from pathlib import Path, PureWindowsPath
 import stat
+import sqlite3
+import time
 import tempfile
 import xml.etree.ElementTree as ET
 import tkinter as tk
@@ -22,7 +24,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.6.4'
+APP = 'Warp Tilt Curator v1.7.0'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -601,6 +603,189 @@ def quality_flags(angles, values):
     return tuple(tuple(names) for names in flags)
 
 
+class DiskCache:
+    """Best-effort local cache; optional batch connection, short transactions."""
+    def __init__(self):
+        base = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache')))
+        self.path = Path(os.environ.get('WARP_CURATOR_CACHE', str(base / 'warp-tilt-curator'))) / 'v17.sqlite3'
+        self.db = None
+        self.pending = {}
+
+    def connect(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=.08)
+        try:
+            db.execute('CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, payload BLOB, touched REAL)')
+            return db
+        except BaseException:
+            db.close(); raise
+
+    def __enter__(self):
+        try: self.db = self.connect()
+        except (OSError, sqlite3.Error): pass
+        return self
+
+    def __exit__(self, *args):
+        self.flush()
+        if self.db is not None:
+            self.db.close(); self.db = None
+
+    @staticmethod
+    def key(kind, parts):
+        return kind + ':' + hashlib.sha256(json.dumps(parts, default=str, sort_keys=True).encode()).hexdigest()
+
+    def get(self, key):
+        if key in self.pending: return self.pending[key]
+        db = self.db
+        try:
+            if db is None: db = self.connect()
+            row = db.execute('SELECT payload FROM cache WHERE key=?', (key,)).fetchone()
+            return row[0] if row else None
+        except (OSError, sqlite3.Error):
+            return None
+        finally:
+            if db is not None and db is not self.db: db.close()
+
+    def put(self, key, payload):
+        if len(payload) > 1024**2: return
+        self.pending[key] = payload
+        if self.db is None or len(self.pending)>=128: self.flush()
+
+    def flush(self):
+        if not self.pending: return
+        db=self.db
+        try:
+            if db is None: db=self.connect()
+            with db:
+                now=time.time()
+                db.executemany('INSERT OR REPLACE INTO cache VALUES (?,?,?)',((k,v,now) for k,v in self.pending.items()))
+                # Logical bound; freed SQLite pages are reused rather than vacuumed on the UI thread.
+                db.execute('DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY touched DESC LIMIT -1 OFFSET 65536)')
+                total=db.execute('SELECT coalesce(sum(length(payload)),0) FROM cache').fetchone()[0]
+                while total>64*1024**2:
+                    db.execute('DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY touched LIMIT 512)')
+                    total=db.execute('SELECT coalesce(sum(length(payload)),0) FROM cache').fetchone()[0]
+        except (OSError,sqlite3.Error): pass
+        finally:
+            self.pending.clear()
+            if db is not None and db is not self.db: db.close()
+
+
+def xml_cache_key(folder, movie, star_dir, allow_fallback):
+    paths = [movie_xml_path(movie, star_dir)]
+    if folder and allow_fallback:
+        paths.append(Path(folder) / (movie_stem(movie) + '.xml'))
+    parts = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            st = path.stat()
+            parts.append((str(path.absolute()), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
+        except OSError:
+            parts.append((str(path.absolute()), None))
+    return DiskCache.key('xml', parts)
+
+
+def cached_xml(cache, folder, movie, star_dir, allow_fallback=True):
+    key = xml_cache_key(folder, movie, star_dir, allow_fallback)
+    raw = cache.get(key)
+    if raw is not None:
+        try:
+            vals = json.loads(raw)
+            if len(vals) == 4 and all(v is None or isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
+                return tuple(vals)
+        except (ValueError, TypeError):
+            pass
+    vals = warp_xml_metrics(folder, movie, star_dir, allow_fallback)
+    if any(v is not None for v in vals) and key == xml_cache_key(folder, movie, star_dir, allow_fallback):
+        cache.put(key, json.dumps(vals).encode())
+    return vals
+
+
+def sustained_flags(angles, values, flags, cancelled=lambda: False):
+    """Find runs of >=3 angular neighbours deviating from a fit excluding the run.
+
+    Fit only bracketed runs, with >=8 external peers; no claim of calibrated accuracy.
+    """
+    output = [list(f) for f in flags]
+    order = sorted(range(len(angles)), key=lambda i: angles[i])
+    for col, (name, direction) in enumerate(zip(QC_NAMES, QC_DIRECTIONS)):
+        if cancelled(): return tuple(tuple(f) for f in output)
+        valid = [i for i in order if col<len(values[i]) and values[i][col] is not None and math.isfinite(values[i][col])]
+        if len(valid) < 11:
+            continue
+        for length in range(3, min(8, len(order)//3)+1):
+            for k in range(2, len(order)-length-1):
+                run = order[k:k+length]
+                if any(i not in valid for i in run):
+                    continue
+                left = [i for i in valid if angles[i] < angles[run[0]]][-5:]
+                right = [i for i in valid if angles[i] > angles[run[-1]]][:5]
+                peers = left + right
+                if len(peers) < 8 or min(len(left),len(right)) < 2:
+                    continue
+                x = np.asarray([angles[i] for i in peers]); y = np.asarray([values[i][col] for i in peers])
+                center = np.mean(x); span = max(np.ptp(x), 1.)
+                x = (x-center)/span
+                fit = np.polyfit(x, y, 2)
+                residual = y-np.polyval(fit,x)
+                scale = max(1.4826*np.median(np.abs(residual)), .05*np.median(np.abs(y)), 1e-8)
+                delta = (np.array([values[i][col] for i in run])-np.polyval(fit,(np.array([angles[i] for i in run])-center)/span))/scale
+                score = np.abs(delta) if direction == 0 else direction*delta
+                if np.all(score > 3.5) and (direction != 0 or np.all(delta > 0) or np.all(delta < 0)):
+                    for i in run:
+                        if name not in output[i]:
+                            output[i].append(name + ' (run)')
+    return tuple(tuple(f) for f in output)
+
+
+def dataset_flags(rows):
+    """Compare series medians for CTF, motion and astigmatism (>=8 peers)."""
+    flags = [[] for _ in rows]
+    for col, name in ((0,'CTF'), (1,'Motion'), (3,'Astigmatism')):
+        valid = [(i,r['medians'][col]) for i,r in enumerate(rows) if r['medians'][col] is not None and r['coverage'][col] >= .5]
+        if len(valid) < 8:
+            continue
+        y = np.array([v for _,v in valid]); center = np.median(y)
+        scale = max(1.4826*np.median(np.abs(y-center)), .05*abs(center), 1e-8)
+        for i,v in valid:
+            if (v-center)/scale > 3.5:
+                flags[i].append(name)
+    return flags
+
+
+def scan_dataset(paths, folder, stop, progress=None):
+    """XML-only scan of on-disk active rows; never opens an MRC or modifies metadata."""
+    rows = []
+    with DiskCache() as cache:
+        for path in paths:
+            if stop.is_set():
+                return None
+            try:
+                doc = Tomostar.read(path)
+                stems = Counter(movie_stem(r.movie).casefold() for r in doc.rows)
+                values = []
+                for r in doc.rows:
+                    if stop.is_set():
+                        return None
+                    values.append(cached_xml(cache, folder, r.movie, path.parent, stems[movie_stem(r.movie).casefold()]==1))
+                cols = [[v[c] for v in values if v[c] is not None] for c in range(4)]
+                row = dict(path=str(path), count=len(values), matched=sum(any(v is not None for v in r) for r in values),
+                           medians=[float(np.median(c)) if c else None for c in cols],
+                           coverage=[len(c)/max(1,len(values)) for c in cols],
+                           flags=[], error='')
+            except Exception as exc:
+                row = dict(path=str(path), count=0, matched=0, medians=[None]*4, coverage=[0.]*4, flags=[], error=str(exc))
+            rows.append(row)
+            if progress:
+                progress(len(rows))
+            stop.wait(.002)
+    for row, flags in zip(rows, dataset_flags(rows)):
+        row['flags'] = flags
+    return rows
+
+
 class QualityWorker:
     """A single latest-request worker. No Tk calls; cancellation between slices."""
     def __init__(self):
@@ -639,26 +824,48 @@ class QualityWorker:
             try:
                 if signature(path) != sig:
                     raise ReviewError('Stack changed; reload folders.')
-                with mrcfile.mmap(str(path), mode='r') as m:
-                    data = m.data
-                    if (1 if data.ndim == 2 else len(data)) != count:
-                        raise ReviewError('Stack count changed; reload folders.')
-                    for i in range(count):
+                cache = DiskCache()
+                image_key = cache.key('image-qc', (str(path), sig, count))
+                image_values = None
+                try:
+                    raw = cache.get(image_key)
+                    candidate = json.loads(raw) if raw is not None else None
+                    if isinstance(candidate,list) and len(candidate)==count and all(isinstance(v,list) and len(v)==4 and all(x is None or isinstance(x,(int,float)) and math.isfinite(x) for x in v) for v in candidate):
+                        image_values = candidate
+                except (ValueError, TypeError):
+                    pass
+                if image_values is None:
+                    image_values = []
+                    with mrcfile.mmap(str(path), mode='r') as m:
+                        data = m.data
+                        if (1 if data.ndim == 2 else len(data)) != count:
+                            raise ReviewError('Stack count changed; reload folders.')
+                        for i in range(count):
+                            with self.cv:
+                                if self.closed or generation != self.generation:
+                                    break
+                            image_values.append(quality_metrics(data if data.ndim == 2 else data[i]))
+                            with self.cv:
+                                self.cv.wait_for(lambda: self.closed or generation != self.generation, timeout=.015)
+                    if len(image_values)==count and signature(path)==sig:
+                        cache.put(image_key,json.dumps(image_values).encode())
+                with cache:
+                    for i, metrics in enumerate(image_values):
                         with self.cv:
                             if self.closed or generation != self.generation:
                                 break
-                        metrics = quality_metrics(data if data.ndim == 2 else data[i])
+                        metrics = tuple(metrics)
                         if movies:
-                            metrics += warp_xml_metrics(xml_folder, movies[i], star_dir,
-                                allow_fallback=stems[movie_stem(movies[i]).casefold()] == 1)
+                            metrics += cached_xml(cache, xml_folder, movies[i], star_dir,
+                                stems[movie_stem(movies[i]).casefold()] == 1)
                         values.append(metrics)
-                        # Yield to the main viewer and storage between slices.
-                        with self.cv:
-                            self.cv.wait_for(lambda: self.closed or generation != self.generation, timeout=.015)
                 if signature(path) != sig:
                     raise ReviewError('Stack changed during analysis.')
                 if angles and len(values) == count:
-                    values = (values, quality_flags(angles, values))
+                    flags = quality_flags(angles, values)
+                    if movies:
+                        flags = sustained_flags(angles, values, flags, lambda: self.closed or generation != self.generation)
+                    values = (values, flags)
             except Exception as exc:
                 error = str(exc)
             with self.cv:
@@ -1017,6 +1224,15 @@ class App:
         self.qc_worker = None
         self.qc_cache = OrderedDict()
         self.qc_target = None
+        self.contrast_cache = OrderedDict()
+        self.render_cache = OrderedDict()
+        self.render_bytes = 0
+        self.dataset_win = None
+        self.dataset_job = None
+        self.dataset_stop = None
+        self.dataset_results = None
+        self.plot_canvas = None
+        self.plot_values = None
         self.build()
         self.search_var.trace_add('write', self.queue_search)
         self.root.bind('<Destroy>', self.cancel_search_on_destroy, add='+')
@@ -1125,6 +1341,7 @@ class App:
         extras.pack(fill='x', pady=(4, 0))
         ttk.Button(extras, text='FFT [F]', command=self.toggle_fft).pack(side='left', fill='x', expand=True)
         ttk.Button(extras, text='Quality…', command=self.open_quality).pack(side='left', fill='x', expand=True, padx=(4, 0))
+        ttk.Button(right, text='Dataset QC…', command=self.open_dataset_qc).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Next flagged tilt [N]', command=self.next_flagged).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Angular cutoff…', command=self.cutoff_dialog).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Clear pending rejects', command=self.clear_rejected).pack(fill='x', pady=4)
@@ -1335,6 +1552,8 @@ class App:
                 messagebox.showerror(APP, 'Could not preserve pending changes. Save them before reloading.', parent=self.root)
                 return
         self.session_suspended = True
+        self.close_dataset_qc()
+        self.render_cache.clear(); self.contrast_cache.clear(); self.render_bytes = 0
         self.cancel_search()
         if self.search_var.get():
             self.search_var.set('')
@@ -1723,6 +1942,8 @@ class App:
                                 tags=('Flagged' if flagged else state,))
         self.refresh_series()
         self.update_montage_labels()
+        if self.plot_canvas is not None:
+            self.draw_quality_plot()
         self.draw_coverage()
         self.schedule_session()
         self.schedule_preload()
@@ -1742,6 +1963,8 @@ class App:
         self.update_info()
         self.schedule_render()
         self.schedule_fft()
+        if self.plot_canvas is not None:
+            self.draw_quality_plot()
         self.schedule_session()
 
     def update_info(self):
@@ -1948,7 +2171,7 @@ class App:
             return
         win = self.qc_win = tk.Toplevel(self.root)
         win.title('Per-tilt image quality')
-        win.geometry(f'{min(1190, win.winfo_screenwidth()-40)}x{min(500, win.winfo_screenheight()-80)}')
+        win.geometry(f'{min(1190, win.winfo_screenwidth()-40)}x{min(650, win.winfo_screenheight()-80)}')
         win.protocol('WM_DELETE_WINDOW', self.close_quality)
         self.qc_title = tk.StringVar(value='')
         ttk.Label(win, textvariable=self.qc_title, padding=(10, 8, 10, 2),
@@ -1982,8 +2205,163 @@ class App:
         self.qc_tree.tag_configure('Flagged', foreground='#b45309')
         win.bind('<Key-n>', lambda e: self.shortcut(e, self.next_flagged))
         self.qc_tree.bind('<<TreeviewSelect>>', self.select_quality_tilt)
+        plotbar = ttk.Frame(win, padding=(8,2))
+        plotbar.pack(side='top', fill='x', before=self.qc_tree.master)
+        self.plot_metric = tk.StringVar(value='CTF fit')
+        self.plot_axis = tk.StringVar(value='Angle')
+        for var, options in ((self.plot_metric, QC_NAMES), (self.plot_axis, ('Angle','Dose'))):
+            chooser = ttk.Combobox(plotbar, textvariable=var, values=options, state='readonly', width=14)
+            chooser.pack(side='left', padx=4)
+            chooser.bind('<<ComboboxSelected>>', lambda e: self.draw_quality_plot())
+        ttk.Button(plotbar, text='Show / hide plot', command=self.toggle_quality_plot).pack(side='left')
+        self.plot_canvas = tk.Canvas(win, height=135, background='#ffffff', highlightthickness=0)
+        self.plot_canvas.bind('<Configure>', lambda e: self.draw_quality_plot())
+        self.plot_canvas.bind('<Button-1>', self.select_plot_tilt)
+        self.plot_canvas.pack(fill='x', padx=8, before=self.qc_tree.master)
         self.qc_worker = QualityWorker()
         self.schedule_quality()
+
+    def toggle_quality_plot(self):
+        c = self.plot_canvas
+        if c.winfo_manager():
+            c.pack_forget()
+        else:
+            c.pack(fill='x', padx=8, before=self.qc_tree.master)
+            self.draw_quality_plot()
+
+    def draw_quality_plot(self):
+        c = self.plot_canvas
+        if c is None or not c.winfo_manager():
+            return
+        c.delete('all'); self.plot_points = []
+        if self.plot_values is None or self.mrc is None or self.current is None:
+            return
+        s = self.current; col = QC_NAMES.index(self.plot_metric.get())
+        dose = self.plot_axis.get() == 'Dose'
+        points = [(i, s.mapping[i].dose if dose else s.angles[i], row[col]) for i,row in enumerate(self.plot_values) if row[col] is not None and math.isfinite(row[col])]
+        if not points:
+            c.create_text(12,12,anchor='nw',text='No measurements available'); return
+        w,h = c.winfo_width(), c.winfo_height()
+        if w < 100 or h < 70: return
+        xs=[x for _,x,y in points]; ys=[y for _,x,y in points]
+        lo,hi=min(xs),max(xs); low,high=min(ys),max(ys)
+        if hi==lo: hi=lo+1
+        if high==low: high=low+max(abs(low)*.1,1e-6)
+        c.create_line(65,10,65,h-26,w-16,h-26,fill='#8190a0')
+        for v in (low,(low+high)/2,high):
+            y=h-26-(v-low)/(high-low)*(h-36)
+            c.create_line(65,y,w-16,y,fill='#e1e6eb')
+            c.create_text(60,y,text=f'{v:.3g}',anchor='e',fill='#475569')
+        c.create_text(65,h-12,text=f'{lo:.3g}',anchor='w'); c.create_text(w-16,h-12,text=f'{hi:.3g}',anchor='e')
+        c.create_text(w/2,h-12,text='Accumulated dose (e⁻/Å²)' if dose else 'Tilt angle (°)')
+        for i,x,y in points:
+            px=65+(x-lo)/(hi-lo)*(w-81); py=h-26-(y-low)/(high-low)*(h-36)
+            self.plot_points.append((px,py,i))
+            flagged = i<len(self.qc_flags) and self.qc_flags[i]
+            color = '#b91c1c' if flagged else '#397ca9'
+            if s.state(i) != 'Keep': color='#9ca3af'
+            radius=5 if i==s.index else 3
+            c.create_oval(px-radius,py-radius,px+radius,py+radius,fill=color,outline='#182638' if i==s.index else color)
+
+    def select_plot_tilt(self, event):
+        if self.plot_values is None or not getattr(self,'plot_points',None): return
+        x,y,i=min(self.plot_points,key=lambda p:(p[0]-event.x)**2+(p[1]-event.y)**2)
+        if (x-event.x)**2+(y-event.y)**2 <= 144:
+            self.show(i)
+            self.qc_tree.selection_set(str(i)); self.qc_tree.see(str(i))
+
+    def open_dataset_qc(self):
+        if self.dataset_win is not None:
+            self.dataset_win.lift(); return
+        if not self.series:
+            self.status.set('Load a dataset first.'); return
+        win = self.dataset_win = tk.Toplevel(self.root)
+        win.title('Dataset QC — Warp XML only'); win.geometry('970x520')
+        win.protocol('WM_DELETE_WINDOW',self.close_dataset_qc)
+        self.dataset_title=tk.StringVar(value='')
+        ttk.Label(win,textvariable=self.dataset_title,padding=8,wraplength=900).pack(fill='x')
+        toolbar=ttk.Frame(win,padding=6); toolbar.pack(fill='x')
+        ttk.Button(toolbar,text='Scan / refresh',command=self.start_dataset_qc).pack(side='left')
+        ttk.Button(toolbar,text='Cancel scan',command=self.cancel_dataset_qc).pack(side='left',padx=4)
+        ttk.Button(toolbar,text='Open series',command=self.open_dataset_selection).pack(side='right')
+        ttk.Button(toolbar,text='XML fallback…',command=self.choose_dataset_xml).pack(side='right',padx=4)
+        self.dataset_tree=self.tree(win,('count','matched','ctf','motion','df','astig','flags'),('Tilts','XML','CTF Å','Motion Å/frame','Defocus µm','Astig. µm','Series flags'),(55,70,75,105,90,90,160),'Series',130)
+        self.dataset_tree.bind('<Double-Button-1>',lambda e:self.open_dataset_selection())
+        self.dataset_tree.tag_configure('Flagged',foreground='#b45309')
+        self.dataset_rows=[]
+        self.dataset_sort=('ctf',True)
+        for col in ('#0','count','matched','ctf','motion','df','astig','flags'):
+            self.dataset_tree.heading(col,command=lambda c=col:self.sort_dataset_qc(c))
+        self.start_dataset_qc()
+
+    def choose_dataset_xml(self):
+        folder=filedialog.askdirectory(parent=self.dataset_win)
+        if folder:
+            self.set_xml_folder(folder); self.start_dataset_qc()
+
+    def start_dataset_qc(self):
+        self.cancel_dataset_qc()
+        paths=tuple(s.path for s in self.series); folder=self.xml_folder.get()
+        self.dataset_rows=[]; self.dataset_tree.delete(*self.dataset_tree.get_children())
+        stop=self.dataset_stop=threading.Event(); results=self.dataset_results=queue.Queue()
+        def work():
+            rows=scan_dataset(paths,folder,stop,lambda n:results.put(('progress',n)))
+            results.put(('done',rows))
+        threading.Thread(target=work,daemon=True).start()
+        self.dataset_title.set(f'Scanning 0/{len(paths)} series…')
+        self.dataset_job=self.root.after(100,lambda:self.poll_dataset_qc(len(paths)))
+
+    def poll_dataset_qc(self,total):
+        self.dataset_job=None
+        if self.dataset_win is None: return
+        while True:
+            try: kind,value=self.dataset_results.get_nowait()
+            except queue.Empty: break
+            if kind=='done':
+                if value is not None:
+                    self.dataset_rows=value; self.display_dataset_qc()
+                    self.dataset_title.set(f'{len(value)} series • {sum(bool(r["flags"]) for r in value)} flagged • On-disk rows only; refresh after edits. Double-click to inspect.')
+                return
+            self.dataset_title.set(f'Scanning {value}/{total} series…')
+        self.dataset_job=self.root.after(100,lambda:self.poll_dataset_qc(total))
+
+    def sort_dataset_qc(self,col):
+        old,reverse=self.dataset_sort; self.dataset_sort=(col,not reverse if old==col else col!='#0')
+        self.display_dataset_qc()
+
+    def display_dataset_qc(self):
+        col,reverse=self.dataset_sort
+        def value(r):
+            if col=='#0':return Path(r['path']).stem.casefold()
+            if col in ('count','matched'):return r[col]
+            if col=='flags':return len(r['flags'])
+            return r['medians'][('ctf','motion','df','astig').index(col)]
+        known=[r for r in self.dataset_rows if value(r) is not None]; missing=[r for r in self.dataset_rows if value(r) is None]
+        rows=sorted(known,key=value,reverse=reverse)+missing
+        self.dataset_tree.delete(*self.dataset_tree.get_children()); self.dataset_paths={}
+        for i,r in enumerate(rows):
+            self.dataset_paths[str(i)]=r['path']
+            self.dataset_tree.insert('','end',iid=str(i),text=Path(r['path']).stem,values=(r['count'],f'{r["matched"]}/{r["count"]}',*('—' if v is None else f'{v:.3g}' for v in r['medians']),r['error'] or ', '.join(r['flags'])),tags=('Flagged',) if r['flags'] else ())
+
+    def open_dataset_selection(self):
+        selection=self.dataset_tree.selection()
+        if selection:
+            path=self.dataset_paths.get(selection[0])
+            for i,s in enumerate(self.series):
+                if str(s.path)==path:
+                    self.go_series(i); self.root.lift(); return
+            self.dataset_title.set('Series no longer active; refresh scan.')
+
+    def cancel_dataset_qc(self):
+        if self.dataset_stop is not None: self.dataset_stop.set()
+        if self.dataset_job is not None:
+            self.root.after_cancel(self.dataset_job); self.dataset_job=None
+        if self.dataset_win is not None: self.dataset_title.set('Scan cancelled. Refresh to restart.')
+
+    def close_dataset_qc(self):
+        self.cancel_dataset_qc()
+        if self.dataset_win is not None:
+            self.dataset_win.destroy(); self.dataset_win=None
 
     def choose_xml(self):
         folder = filedialog.askdirectory(parent=self.qc_win, initialdir=self.xml_folder.get() or str(self.loaded_folders[0].parent if self.loaded_folders else Path.cwd()))
@@ -2032,6 +2410,9 @@ class App:
             self.qc_worker.request()
         self.qc_target = None
         self.qc_flags = ()
+        self.plot_values = None
+        if self.plot_canvas is not None:
+            self.draw_quality_plot()
 
     def schedule_quality(self):
         if self.qc_win is None:
@@ -2053,10 +2434,7 @@ class App:
             self.qc_title.set('No validated tilt series')
             return
         self.qc_target = key
-        if key in self.qc_cache:
-            self.qc_cache.move_to_end(key)
-            self.display_quality(self.qc_cache[key])
-            return
+        # Revalidate XML signatures in the worker, even for an in-memory result.
         self.qc_title.set(f'{self.current.path.stem} — analysis queued…')
         self.qc_job = self.root.after(350, self.start_quality)
 
@@ -2095,6 +2473,8 @@ class App:
             return
         s = self.current
         values, self.qc_flags = result
+        self.plot_values = values
+        self.draw_quality_plot()
         self.qc_tree.delete(*self.qc_tree.get_children())
         for i, metrics in enumerate(values):
             formatted = tuple('—' if v is None or not math.isfinite(v) else f'{v:.4g}' for v in metrics)
@@ -2123,6 +2503,8 @@ class App:
             self.qc_worker.close()
             self.qc_worker = None
         if self.qc_win is not None:
+            self.plot_canvas = None
+            self.plot_values = None
             self.qc_win.destroy()
             self.qc_win = None
 
@@ -2152,15 +2534,37 @@ class App:
             y = min(max(int(self.center[1] * h - vh / 2), 0), h - vh)
             dw, dh = max(1, min(cw, round(vw * scale))), max(1, min(ch, round(vh * scale)))
             clip = self.clip.get()
-            fixed = self.fixed if self.lock.get() else limits(arr, clip)
-            pgm = pixels(arr[y:y + vh, x:x + vw], dw, dh, clip, self.invert.get(), fixed)
-            self.photo = tk.PhotoImage(data=pgm, format='PPM')
-            self.canvas.delete('all')
-            self.canvas.create_image((cw + 5) / 2, (ch + 5) / 2, image=self.photo,
-                                     tags=('tilt-image',))
+            identity = (self.current.stack, self.current.stack_sig, self.current.index)
+            contrast_key = (identity, clip)
+            if self.lock.get():
+                fixed = self.fixed
+            else:
+                fixed = self.contrast_cache.get(contrast_key)
+                if fixed is None:
+                    fixed = limits(arr, clip); self.contrast_cache[contrast_key] = fixed
+                    if len(self.contrast_cache)>512: self.contrast_cache.popitem(last=False)
+                else: self.contrast_cache.move_to_end(contrast_key)
+            key = (identity, x,y,vw,vh,dw,dh,clip,self.invert.get(),fixed)
+            pgm = self.render_cache.get(key)
+            if pgm is None:
+                pgm = pixels(arr[y:y + vh, x:x + vw], dw, dh, clip, self.invert.get(), fixed)
+                if len(pgm)<=32*1024**2:
+                    self.render_cache[key]=pgm; self.render_bytes+=len(pgm)
+                    while self.render_bytes>32*1024**2 or len(self.render_cache)>128:
+                        self.render_bytes-=len(self.render_cache.popitem(last=False)[1])
+            else: self.render_cache.move_to_end(key)
+            photo = tk.PhotoImage(data=pgm, format='PPM')
+            if self.canvas.find_withtag('tilt-image'):
+                self.canvas.itemconfigure('tilt-image', image=photo)
+                self.canvas.coords('tilt-image',(cw+5)/2,(ch+5)/2)
+            else:
+                self.canvas.delete('all')
+                self.canvas.create_image((cw + 5) / 2, (ch + 5) / 2, image=photo,tags=('tilt-image',))
+            self.photo = photo
             self._displayed_tilt = (id(self.current), self.current.index)
             self.update_rejection_outline()
-            self.canvas.create_text(10, 10, text=f'{self.zoom:.2f}× fit', fill='#ffffff', anchor='nw')
+            self.canvas.delete('zoom-label')
+            self.canvas.create_text(10, 10, text=f'{self.zoom:.2f}× fit', fill='#ffffff', anchor='nw', tags=('zoom-label',))
         except Exception as exc:
             self.canvas.delete('all')
             self.canvas.create_text(15, 15, text=f'Image display failed: {exc}', fill='white', anchor='nw', width=max(250, self.canvas.winfo_width() - 30))
@@ -2236,10 +2640,17 @@ class App:
             if self.montage is not win or self.current is not s or i >= len(s.mapping):
                 return
             try:
-                arr = self.frame(i)
-                h, w = arr.shape
+                h,w = self.mrc.data.shape[-2:]
                 scale = min(138 / w, 102 / h)
-                pgm = pixels(arr, max(1, round(w * scale)), max(1, round(h * scale)), self.clip.get(), self.invert.get(), self.fixed if self.lock.get() else None)
+                dw,dh = max(1,round(w*scale)),max(1,round(h*scale))
+                fixed = self.fixed if self.lock.get() else None
+                cache = DiskCache()
+                key = cache.key('thumbnail',(str(s.stack),s.stack_sig,i,dw,dh,self.clip.get(),self.invert.get(),fixed))
+                pgm = cache.get(key)
+                header = f'P5\n{dw} {dh}\n255\n'.encode()
+                if pgm is None or not pgm.startswith(header) or len(pgm)!=len(header)+dw*dh:
+                    pgm = pixels(self.frame(i),dw,dh,self.clip.get(),self.invert.get(),fixed)
+                    cache.put(key,pgm)
                 photo = tk.PhotoImage(data=pgm, format='PPM')
                 cell = tk.Frame(grid, bg='#31404b', padx=3, pady=3)
                 cell.grid(row=i // 6, column=i % 6, padx=4, pady=4)
@@ -2359,6 +2770,7 @@ class App:
 
     def shutdown(self):
         self.cancel_search()
+        self.close_dataset_qc()
         self.flush_session()
         if self.session_writer is not None:
             self.session_writer.close()
