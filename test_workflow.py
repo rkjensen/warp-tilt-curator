@@ -31,29 +31,56 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(quality_metrics(np.ones((32,32))), (1.,0.,None,None))
         self.assertEqual(quality_metrics(np.full((32,32), np.nan)), (None,)*4)
 
-    def test_zero_and_angular_summary(self):
+    def test_dose_and_angular_summary(self):
         with tempfile.TemporaryDirectory() as d:
             star, stack, _ = fixture(Path(d), angles=(-6., -3., .01, 3., 6.))
             s, = discover(star.parent, stack.parent.parent)
-            s.load(start_at_zero=True)
-            self.assertEqual(s.index, 2)
+            s.load(start_at_lowest_dose=True)
+            self.assertEqual(s.index, 0)  # first exposure is at -6 degrees
             s.rejected.add(s.mapping[2].movie)
             kept, gap, unrepresented = angular_summary(s)
             self.assertEqual(kept, [-6,-3,3,6])
             self.assertEqual(gap, 6.)
             self.assertEqual(unrepresented, 0)
 
-    def test_zero_prefers_active_slice_after_save(self):
+    def test_dose_prefers_active_slice_after_save(self):
         with tempfile.TemporaryDirectory() as d:
             star, stack, _ = fixture(Path(d), angles=(-6., -3., 0., 3., 6.))
             s, = discover(star.parent, stack.parent.parent)
             s.load()
-            s.rejected.add(s.mapping[2].movie)
+            s.rejected.add(s.mapping[0].movie)
             s.save()
             s, = discover(star.parent, stack.parent.parent)
-            s.load(start_at_zero=True)
-            self.assertIn(s.index, (1,3))
+            s.load(start_at_lowest_dose=True)
+            self.assertEqual(s.index, 1)
             self.assertEqual(s.state(s.index), 'Keep')
+
+    def test_lowest_dose_reordered_partial_stack_and_preload(self):
+        from warp_tilt_curator import Preloader
+        with tempfile.TemporaryDirectory() as d:
+            star, stack, _ = fixture(Path(d), angles=(12., 9., 0., -3., 6.), indices=(2, 0, 4, 1))
+            s, = discover(star.parent, stack.parent.parent)
+            s.load(start_at_lowest_dose=True)
+            self.assertEqual(s.index, 1)
+            self.assertEqual(s.angles[s.index], 12.)
+            s.rejected.add(s.mapping[1].movie)
+            s.save()
+            s, = discover(star.parent, stack.parent.parent)
+            s.load(start_at_lowest_dose=True)
+            self.assertEqual(s.index, 3)
+            loader = Preloader(budget=32 * 48 * 4)
+            try:
+                loader.request(stack, -1, star)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    with loader.cv:
+                        if loader.cache:
+                            break
+                    time.sleep(.01)
+                self.assertEqual(set(loader.take(stack)), {3})
+            finally:
+                loader.close()
+                loader.worker.join(5)
 
     def test_rounded_reordered_angles_and_ambiguity(self):
         from warp_tilt_curator import match_rows, Tilt
@@ -158,33 +185,52 @@ class WorkflowTests(unittest.TestCase):
             time.sleep(.015)
         return False
 
-    def test_optional_zero_start_and_preloading(self):
+    def test_optional_dose_start_and_preloading(self):
         app = self.app
-        self.assertFalse(app.start_at_zero.get())
+        self.assertFalse(app.start_at_lowest_dose.get())
         self.assertEqual(app.current.index, 0)
         app.preload_enabled.set(True)
         with patch.object(app.preloader, 'request') as request:
             app.schedule_preload()
             request.assert_called_with(app.series[1].stack, 0)
-            app.zero_check.invoke()
-            request.assert_called_with(app.series[1].stack, -1)
+            app.dose_check.invoke()
+            request.assert_called_with(app.series[1].stack, -1, app.series[1].path)
         app.preload_enabled.set(False)
-        self.assertTrue(app.start_at_zero.get())
+        self.assertTrue(app.start_at_lowest_dose.get())
         self.assertEqual(app.current.index, 0)  # no jump on toggle
+        # Change acquisition order: slice 3 (angle +3) is the lowest dose.
+        star = app.series[1].path
+        raw = star.read_bytes()
+        star.write_bytes(raw.replace(b'  2.5  ', b'  20.0  ').replace(b'  10.0  ', b'  0.5  '))
         app.step_series(1)
-        self.assertEqual(app.current.index, 2)
+        self.assertEqual(app.current.index, 3)
+        app.jump_zero()
+        self.assertEqual(app.current.index, 2)  # Home remains angle-based
         app.show(3)
-        app.zero_check.invoke()
+        app.dose_check.invoke()
         app.step_series(1)
         self.assertEqual(app.current.index, 0)
         app.step_series(-1)
         self.assertEqual(app.current.index, 3)  # preserve previous selection
-        app.zero_check.invoke()
+        app.dose_check.invoke()
         self.assertTrue(app.flush_session())
         self.dispose()
         self.launch()
-        self.assertTrue(self.app.start_at_zero.get())
+        self.assertTrue(self.app.start_at_lowest_dose.get())
         self.assertEqual(self.app.current.index, 3)
+
+    def test_legacy_zero_preference_migrates(self):
+        self.assertTrue(self.app.flush_session())
+        path = self.app.session_file
+        self.dispose(flush=False)
+        data = json.loads(path.read_text())
+        data.pop('start_at_lowest_dose', None)
+        data['start_at_zero'] = True
+        path.write_text(json.dumps(data))
+        self.launch()
+        self.assertTrue(self.app.start_at_lowest_dose.get())
+        self.assertTrue(self.app.session_payload()['start_at_lowest_dose'])
+        self.assertEqual(self.app.current.index, 0)
 
     def test_review_shortcut_and_filter(self):
         app = self.app
