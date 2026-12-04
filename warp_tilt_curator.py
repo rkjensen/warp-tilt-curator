@@ -24,7 +24,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.7.0'
+APP = 'Warp Tilt Curator v1.7.1'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -2208,8 +2208,8 @@ class App:
         plotbar = ttk.Frame(win, padding=(8,2))
         plotbar.pack(side='top', fill='x', before=self.qc_tree.master)
         self.plot_metric = tk.StringVar(value='CTF fit')
-        self.plot_axis = tk.StringVar(value='Angle')
-        for var, options in ((self.plot_metric, QC_NAMES), (self.plot_axis, ('Angle','Dose'))):
+        self.plot_axis = tk.StringVar(value='Dose')
+        for var, options in ((self.plot_metric, QC_NAMES), (self.plot_axis, ('Dose','Angle'))):
             chooser = ttk.Combobox(plotbar, textvariable=var, values=options, state='readonly', width=14)
             chooser.pack(side='left', padx=4)
             chooser.bind('<<ComboboxSelected>>', lambda e: self.draw_quality_plot())
