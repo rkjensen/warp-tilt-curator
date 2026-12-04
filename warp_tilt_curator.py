@@ -22,7 +22,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.6.3'
+APP = 'Warp Tilt Curator v1.6.4'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -452,6 +452,11 @@ def initial_slice(angles, mapping, present):
     return min(range(len(angles)), key=lambda i: (mapping[i].movie not in present, abs(angles[i]), i))
 
 
+def lowest_dose_slice(mapping, present):
+    """Earliest recorded exposure among represented, retained tilts."""
+    return min(range(len(mapping)), key=lambda i: (mapping[i].movie not in present, mapping[i].dose, i))
+
+
 def angular_summary(s):
     present = s.present
     rejected = s.rejected or set()
@@ -680,11 +685,11 @@ class Preloader:
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
 
-    def request(self, path=None, start=0):
+    def request(self, path=None, start=0, star_path=None):
         with self.cv:
             self.generation += 1
             self.cache = None
-            self.requested = (self.generation, path, start) if path else None
+            self.requested = (self.generation, path, start, star_path) if path else None
             self.cv.notify()
 
     def take(self, path):
@@ -710,7 +715,7 @@ class Preloader:
                 self.cv.wait_for(lambda: self.closed or self.requested is not None)
                 if self.closed:
                     return
-                generation, path, start = self.requested
+                generation, path, start, star_path = self.requested
                 self.requested = None
             try:
                 sig = signature(path)
@@ -722,8 +727,16 @@ class Preloader:
                     size = data.nbytes // n
                     count = min(n, self.budget // max(1, size))
                     if start < 0:
-                        angles = read_angles(path.with_suffix('.rawtlt'))
-                        start = min(range(n), key=lambda i: abs(angles[i])) if len(angles) == n else 0
+                        # Resolve the same validated movie/angle mapping as the viewer.
+                        # Do this in the worker, never on the GUI thread.
+                        start = 0
+                        if star_path is not None:
+                            doc = Tomostar.read(star_path)
+                            angles = read_angles(path.with_suffix('.rawtlt'))
+                            if len(angles) != n:
+                                continue
+                            mapping, _ = map_stack(doc, angles)
+                            start = lowest_dose_slice(mapping, {r.movie for r in doc.rows})
                     for offset in range(count):
                         with self.cv:
                             if self.closed or generation != self.generation:
@@ -772,7 +785,7 @@ class Series:
     def angle_path(self):
         return self.stack.with_suffix('.rawtlt')
 
-    def load(self, start_at_zero=False):
+    def load(self, start_at_lowest_dose=False):
         if self.stack is None:
             raise ReviewError(self.problem)
         doc = Tomostar.read(self.path)
@@ -792,7 +805,7 @@ class Series:
         self.from_backup = from_backup
         self.stack_sig, self.angle_sig = stsig, asig
         self.rejected = set()
-        self.index = ((initial_slice(angles, mapping, self.present) if start_at_zero else 0)
+        self.index = ((lowest_dose_slice(mapping, self.present) if start_at_lowest_dose else 0)
                       if self.index < 0 else min(self.index, len(mapping) - 1))
 
     def validate(self):
@@ -959,7 +972,7 @@ class App:
         self.preloader = Preloader()
         self.cached_frames = {}
         self.preload_enabled = tk.BooleanVar(value=True)
-        self.start_at_zero = tk.BooleanVar(value=False)
+        self.start_at_lowest_dose = tk.BooleanVar(value=False)
         self.reviewed_var = tk.BooleanVar(value=False)
         self.loaded_folders = None
         self.current = None
@@ -1007,7 +1020,7 @@ class App:
         self.build()
         self.search_var.trace_add('write', self.queue_search)
         self.root.bind('<Destroy>', self.cancel_search_on_destroy, add='+')
-        for var in (self.clip, self.invert, self.preload_enabled, self.start_at_zero):
+        for var in (self.clip, self.invert, self.preload_enabled, self.start_at_lowest_dose):
             var.trace_add('write', lambda *_: self.schedule_session())
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         if tomostar and tiltstack:
@@ -1059,9 +1072,9 @@ class App:
         self.review_check.pack(anchor='w', pady=(3, 0))
         ttk.Checkbutton(left, text='Preload next series', variable=self.preload_enabled,
                         command=self.schedule_preload).pack(anchor='w', pady=(3, 0))
-        self.zero_check = ttk.Checkbutton(left, text='Start near 0°', variable=self.start_at_zero,
+        self.dose_check = ttk.Checkbutton(left, text='Start at lowest dose', variable=self.start_at_lowest_dose,
                                           command=self.schedule_preload)
-        self.zero_check.pack(anchor='w', pady=(3, 0))
+        self.dose_check.pack(anchor='w', pady=(3, 0))
         if not self.classic:
             ttk.Separator(left, orient='horizontal').pack(fill='x', pady=(4, 1))
         self.undo_button = ttk.Button(left, text='Undo deletion (Ctrl+Z)', command=self.undo)
@@ -1198,7 +1211,7 @@ class App:
                     'fingerprint': session_fingerprint(s), 'pending': sorted(s.rejected or ())}
         return {'version': 1, 'current': self.current.path.name if self.current else None,
                 'clip': self.clip.get(), 'invert': self.invert.get(),
-                'preload': self.preload_enabled.get(), 'start_at_zero': self.start_at_zero.get(),
+                'preload': self.preload_enabled.get(), 'start_at_lowest_dose': self.start_at_lowest_dose.get(),
                 'filter': self.filter_var.get(), 'xml_folder': self.xml_folder.get(),
                 'records': records, 'stale': dict(self.session_stale)}
 
@@ -1261,7 +1274,7 @@ class App:
             self.clip.set(min(10., max(0., clip)))
         self.invert.set(bool(data.get('invert', False)))
         self.preload_enabled.set(bool(data.get('preload', True)))
-        self.start_at_zero.set(bool(data.get('start_at_zero', False)))
+        self.start_at_lowest_dose.set(bool(data.get('start_at_lowest_dose', data.get('start_at_zero', False))))
         folder = data.get('xml_folder', '')
         self.xml_folder.set(folder if isinstance(folder, str) else '')
         filter_name = data.get('filter', 'All')
@@ -1283,7 +1296,7 @@ class App:
             try:
                 if s is None:
                     raise ReviewError('Series is no longer active.')
-                s.load(start_at_zero=self.start_at_zero.get())
+                s.load(start_at_lowest_dose=self.start_at_lowest_dose.get())
                 if session_fingerprint(s) != rec.get('fingerprint'):
                     raise ReviewError('Metadata or stack changed.')
                 movies = set(pending)
@@ -1569,7 +1582,7 @@ class App:
         self.lock.set(False)
         try:
             if s.doc is None:
-                s.load(start_at_zero=self.start_at_zero.get())
+                s.load(start_at_lowest_dose=self.start_at_lowest_dose.get())
             else:
                 s.validate()
             rec = getattr(s, 'session_record', None)
@@ -1644,8 +1657,8 @@ class App:
             i = next((i for i in self.visible_indices() if i > current_i and self.series[i].stack), None)
             if i is not None:
                 s = self.series[i]
-                start = s.index if s.index >= 0 else (-1 if self.start_at_zero.get() else 0)
-                target = (s.stack, start)
+                start = s.index if s.index >= 0 else (-1 if self.start_at_lowest_dose.get() else 0)
+                target = (s.stack, start, s.path) if start < 0 else (s.stack, start)
         if target != self._preload_key:
             self._preload_key = target
             self.preloader.request(*target) if target else self.preloader.request()
