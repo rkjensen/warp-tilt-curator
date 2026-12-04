@@ -60,7 +60,7 @@ Use **unaligned** WarpTools `ts_stack` output from the same series. Stacks can b
 
 ## Review a series
 
-1. **Pick a series** on the left. Use the review filter or `Ctrl+F` to find one by name. **Start near 0°** is optional; previously visited series remember their slice.
+1. **Pick a series** on the left. Use the review filter or `Ctrl+F` to find one by name. **Start at lowest dose** (v1.6.4) is optional and off by default. When enabled, new series open at the retained stack slice with the smallest recorded `_wrpDose`, rather than the angle nearest 0°, so a nonzero acquisition starting angle is supported. If the first exposure was removed, the next lowest-dose retained slice is used. Ties follow stack order. Preloading follows the same selection in its background worker. Existing enabled Start near 0° preferences migrate to the new setting; previously visited series remember their slice. `Home` still jumps to the retained tilt closest to 0°.
 2. **Inspect the tilts.** The list on the right shows angle, state and accumulated dose. Use **Montage** for an overview or **FFT** to check the selected tilt. The angular coverage strip shows what would remain if you saved.
 3. **Mark bad tilts.** Pending rejections are outlined in red and can still be kept or undone. To mark several at once, use the angular cutoff on the current series.
 4. **Save or move on.** **Review + next** lets you save pending rejections, mark the series reviewed, and advance. **Next** alone doesn't save or mark anything reviewed.
