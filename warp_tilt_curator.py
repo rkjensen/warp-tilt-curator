@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import warnings
 from dataclasses import dataclass
 from datetime import datetime
 import math
@@ -11,6 +13,7 @@ import json
 import threading
 import queue
 from collections import OrderedDict, Counter
+from functools import lru_cache
 import os
 from pathlib import Path, PureWindowsPath
 import stat
@@ -24,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.7.1'
+APP = 'Warp Tilt Curator v1.8.0'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -85,7 +88,11 @@ class Tomostar:
     @classmethod
     def read(cls, path):
         path = Path(path)
-        raw = path.read_bytes()
+        return cls.from_bytes(path,path.read_bytes())
+
+    @classmethod
+    def from_bytes(cls,path,raw):
+        path=Path(path)
         encoding = 'utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf-8'
         try:
             lines = raw.decode(encoding).splitlines(keepends=True)
@@ -235,6 +242,38 @@ def map_stack(doc, angles):
         raise original
 
 
+HISTORY_FILE = '.warp_tilt_curator_history.jsonl'
+
+
+def record_edit(path, kind, before, after, archive):
+    """Best-effort append after a committed edit; recovery still uses exact backups.
+
+    One record per file operation with before/after hashes and changed movie rows.
+    A failure cannot undo an already committed edit; warn rather than report failure.
+    """
+    try:
+        def rows(raw):
+            if raw is None: return {}
+            try: return {r.movie:r for r in Tomostar.from_bytes(path,raw).rows}
+            except ReviewError: return {}  # Archive/restore may concern a blocked series.
+        old,new=rows(before),rows(after)
+        changed=[]
+        for action,source,other in [('Removed',old,new),('Restored',new,old)]:
+            for movie,r in source.items():
+                if movie not in other:
+                    changed.append(dict(action=action,movie=movie,angle=r.angle,dose=r.dose))
+        event=dict(timestamp=datetime.now().astimezone().isoformat(),version=APP,series=path.name,
+                   operation=kind,backup=str(Path(archive).resolve().relative_to(path.parent.resolve())),
+                   before_sha256=hashlib.sha256(before).hexdigest() if before is not None else '',
+                   after_sha256=hashlib.sha256(after).hexdigest() if after is not None else '',
+                   changes=changed)
+        with (path.parent/HISTORY_FILE).open('a',encoding='utf-8') as f:
+            f.write(json.dumps(event,ensure_ascii=False)+'\n'); f.flush(); os.fsync(f.fileno())
+    except Exception as exc:
+        try: warnings.warn(f'Edit committed but curation history could not be written: {exc}',RuntimeWarning)
+        except RuntimeWarning: pass
+
+
 def atomic_edit(path, expected, replacement):
     """Write a unique durable backup, then atomically replace the original."""
     path = Path(path)
@@ -265,6 +304,7 @@ def atomic_edit(path, expected, replacement):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+    record_edit(path,'Edit',expected,replacement,backup)
     return Path(backup)
 
 
@@ -287,6 +327,7 @@ def archive_series(path, expected):
     except BaseException:
         Path(archive).unlink(missing_ok=True)
         raise
+    record_edit(path,'Archive series',expected,None,archive)
     return Path(archive)
 
 
@@ -311,6 +352,7 @@ def restore_deleted_series(folder, archive):
         os.link(tmp, target)
     finally:
         Path(tmp).unlink(missing_ok=True)
+    record_edit(target,'Restore series',None,raw,archive)
     return target
 
 
@@ -350,6 +392,13 @@ class ReviewStore:
             entries[s.path.name] = self.fingerprint(s)
         else:
             entries.pop(s.path.name, None)
+        self.replace_entries(entries)
+
+    def clear_many(self,series):
+        names={s.path.name for s in series}
+        self.replace_entries({k:v for k,v in self.entries.items() if k not in names})
+
+    def replace_entries(self,entries):
         if entries == self.entries:
             return
         fd, tmp = tempfile.mkstemp(prefix='.curator-review-', dir=self.path.parent)
@@ -484,20 +533,20 @@ def spectrum(image, maximum=512):
     return np.abs(np.fft.fftshift(np.fft.fft2(a))) ** 2
 
 
-def quality_metrics(image):
+def quality_metrics(image, include_ice=False):
     """Raw descriptive metrics, not CTF resolution or a calibrated quality score."""
     h, w = image.shape
     sample = image[::max(1, math.ceil(h/256)), ::max(1, math.ceil(w/256))]
     sample = np.asarray(sample, dtype=np.float64)
     finite = sample[np.isfinite(sample)]
     if not finite.size:
-        return (None, None, None, None)
+        return (None,) * (5 if include_ice else 4)
     median = float(np.median(finite))
     contrast = float(np.median(np.abs(finite - median)))
     try:
         power = spectrum(image, 256)
     except ReviewError:
-        return (median, contrast, None, None)
+        return (median, contrast, None, None) + ((None,) if include_ice else ())
     n = power.shape[0]
     f = np.fft.fftshift(np.fft.fftfreq(n))
     fy, fx = np.meshgrid(f, f, indexing='ij')
@@ -505,7 +554,7 @@ def quality_metrics(image):
     band = (radius >= .05) & (radius <= .45)
     total = float(power[band].sum())
     if not total or not math.isfinite(total):
-        return (median, contrast, None, None)
+        return (median, contrast, None, None) + ((None,) if include_ice else ())
     high = float(power[band & (radius >= .25)].sum() / total)
     # Second angular moment in the mid/high band: 0 isotropic, 1 directional.
     annulus = (radius >= .15) & (radius <= .45)
@@ -513,10 +562,49 @@ def quality_metrics(image):
     denom = float(weights.sum())
     direction = np.arctan2(fy[annulus], fx[annulus])
     anisotropy = float(abs(np.sum(weights * np.exp(2j * direction))) / denom) if denom else None
-    return (median, contrast, high, anisotropy)
+    return (median, contrast, high, anisotropy) + ((ice_peak_score(power),) if include_ice else ())
 
 
-QC_NAMES = ('Median', 'MAD', 'HF fraction', 'Anisotropy', 'CTF fit', 'Motion', 'Defocus', 'Astigmatism')
+@lru_cache(maxsize=4)
+def ice_geometry(n):
+    """Read-only radial-bin indices, reused for identical FFT crop sizes."""
+    y,x=np.indices((n,n),dtype=float); x-=n//2; y-=n//2
+    x=x.ravel(); y=y.ravel(); r=np.hypot(x,y); shells=np.rint(r).astype(int)
+    indices=np.flatnonzero((shells>=math.ceil(.1*n)) & (shells<=math.floor(.45*n)))
+    indices=indices[np.argsort(shells[indices],kind='stable')]
+    cuts=np.flatnonzero(np.diff(shells[indices]))+1
+    groups=np.split(indices,cuts)
+    band=np.flatnonzero((r>=.1*n)&(r<=.45*n))
+    half=(y>0)|((y==0)&(x>0))
+    return x,y,r,groups,band,half
+
+
+def ice_peak_score(power):
+    """Two independent localized Fourier peak pairs, relative to radial background.
+
+    Unitless heuristic in cycles/pixel, not an ice lattice identification.
+    Integrate a 3x3 neighbourhood to reduce sensitivity to subpixel peak position.
+    """
+    n = power.shape[0]
+    if n < 96 or not np.isfinite(power).all() or power.max() <= 0:
+        return None
+    sm=(np.roll(power,-1,axis=1)+power+np.roll(power,1,axis=1))/3.
+    sm=((np.roll(sm,-1,axis=0)+sm+np.roll(sm,1,axis=0))/3.).ravel()
+    x,y,r,groups,band,half=ice_geometry(n)
+    ratio=np.zeros_like(sm,dtype=float)
+    floor=max(float(np.median(sm[band]))*.01,float(sm.max())*1e-12,1e-30)
+    for group in groups:
+        values=sm[group]
+        ratio[group]=values/max(float(np.median(values)),floor)
+    # Reject tiny leakage peaks in a spectrum dominated by very low frequencies.
+    ratio[(~half)|(9*sm<1e-4*float(power.sum()))]=0
+    i=int(np.argmax(ratio)); first=float(ratio[i]); denom=r*r[i]
+    independent=(np.abs(x*x[i]+y*y[i])<.866*denom)&(r>0)
+    second=float(np.max(np.where(independent,ratio,0)))
+    return min(first,second)
+
+
+QC_NAMES = ('Median', 'MAD', 'HF fraction', 'Anisotropy', 'CTF fit', 'Motion', 'Defocus', 'Astigmatism', 'Ice-like peaks')
 QC_DIRECTIONS = (0, 0, -1, 1, 1, 1, 0, 1)  # 0: both, -1: low, 1: high
 
 
@@ -568,7 +656,7 @@ def warp_xml_metrics(folder, movie, star_dir=None, allow_fallback=True):
     return res, motion, df, abs(astig) if astig is not None else None
 
 
-def quality_flags(angles, values):
+def quality_flags(angles, values, threshold=3.5):
     """Conservative leave-one-out local angle trend, with robust residual scale.
 
     At least eight finite measurements per metric; fit to up to ten nearest
@@ -598,7 +686,7 @@ def quality_flags(angles, values):
                         .05 * float(np.median(np.abs(y))), 1e-8)
             delta = (value - baseline) / scale
             score = abs(delta) if direction == 0 else direction*delta
-            if score > 3.5:
+            if score > threshold:
                 flags[i].append(name)
     return tuple(tuple(names) for names in flags)
 
@@ -703,7 +791,7 @@ def cached_xml(cache, folder, movie, star_dir, allow_fallback=True):
     return vals
 
 
-def sustained_flags(angles, values, flags, cancelled=lambda: False):
+def sustained_flags(angles, values, flags, cancelled=lambda: False, threshold=3.5):
     """Find runs of >=3 angular neighbours deviating from a fit excluding the run.
 
     Fit only bracketed runs, with >=8 external peers; no claim of calibrated accuracy.
@@ -733,14 +821,14 @@ def sustained_flags(angles, values, flags, cancelled=lambda: False):
                 scale = max(1.4826*np.median(np.abs(residual)), .05*np.median(np.abs(y)), 1e-8)
                 delta = (np.array([values[i][col] for i in run])-np.polyval(fit,(np.array([angles[i] for i in run])-center)/span))/scale
                 score = np.abs(delta) if direction == 0 else direction*delta
-                if np.all(score > 3.5) and (direction != 0 or np.all(delta > 0) or np.all(delta < 0)):
+                if np.all(score > threshold) and (direction != 0 or np.all(delta > 0) or np.all(delta < 0)):
                     for i in run:
-                        if name not in output[i]:
+                        if name not in output[i] and name + ' (run)' not in output[i]:
                             output[i].append(name + ' (run)')
     return tuple(tuple(f) for f in output)
 
 
-def dataset_flags(rows):
+def dataset_flags(rows, threshold=3.5):
     """Compare series medians for CTF, motion and astigmatism (>=8 peers)."""
     flags = [[] for _ in rows]
     for col, name in ((0,'CTF'), (1,'Motion'), (3,'Astigmatism')):
@@ -750,9 +838,65 @@ def dataset_flags(rows):
         y = np.array([v for _,v in valid]); center = np.median(y)
         scale = max(1.4826*np.median(np.abs(y-center)), .05*abs(center), 1e-8)
         for i,v in valid:
-            if (v-center)/scale > 3.5:
+            if (v-center)/scale > threshold:
                 flags[i].append(name)
     return flags
+
+
+def combined_flags(angles, values, doses=(), threshold=3.5, cancelled=lambda: False, runs=True):
+    """Rank-adaptive robust angle/dose trend; otherwise v1.7 fit.
+
+    Leave one tilt out; IRLS with Huber weights limits influence of corrupted peers.
+    Quadratic angle and dose terms model smooth trends, not physical dose correction.
+    """
+    angles = np.asarray(angles, dtype=float)
+    d = np.asarray(doses,dtype=float)
+    design = None
+    if len(d)==len(angles) and len(d)>=16 and np.isfinite(d).all() and np.ptp(d)>0 and np.ptp(angles)>0:
+        a=(angles-np.mean(angles))/np.ptp(angles)
+        z=(d-d.min())/np.ptp(d)
+        # Dose-symmetric acquisition makes dose and |angle| almost collinear.
+        # Construct an orthogonal, rank-adaptive basis; prefer dose terms and
+        # drop near-duplicate angle terms rather than fitting unstable coefficients.
+        basis=[]
+        for column in (np.ones(len(a)),z,z*z,np.exp(-10*z),a,a*a):
+            residual=column.astype(float).copy()
+            for b in basis: residual-=np.dot(b,residual)*b
+            norm=np.linalg.norm(residual)
+            if norm>0.06*np.linalg.norm(column): basis.append(residual/norm)
+        if len(basis)>=3: design=np.column_stack(basis)
+    if design is None:
+        flags=quality_flags(angles,values,threshold)
+        if runs: flags=sustained_flags(angles,values,flags,cancelled,threshold)
+        out=[list(f) for f in flags]
+    else:
+        out=[[] for _ in angles]
+        for col,(name,direction) in enumerate(zip(QC_NAMES,QC_DIRECTIONS)):
+            if cancelled(): break
+            valid=np.array([i for i,v in enumerate(values) if col<len(v) and v[col] is not None and math.isfinite(v[col])],dtype=int)
+            if len(valid)<16:
+                # Preserve the original test where only a few XML values are available.
+                old=quality_flags(angles,values,threshold)
+                for i in valid:
+                    if name in old[i]: out[i].append(name)
+                continue
+            for i in valid:
+                peer=valid[valid!=i]; X=design[peer]; y=np.array([values[j][col] for j in peer])
+                if np.linalg.matrix_rank(X)<design.shape[1] or np.linalg.cond(X)>150: continue
+                floor=max(.05*float(np.median(np.abs(y))),1e-8)
+                w=np.ones(len(y))
+                for _ in range(6):
+                    beta=np.linalg.lstsq(X*w[:,None],y*w,rcond=None)[0]
+                    residual=y-X@beta
+                    scale=max(1.4826*float(np.median(np.abs(residual-np.median(residual)))),floor)
+                    w=np.sqrt(np.minimum(1.,1.5*scale/np.maximum(np.abs(residual),1e-12)))
+                delta=(values[i][col]-design[i]@beta)/scale
+                score=abs(delta) if direction==0 else direction*delta
+                if score>threshold: out[i].append(name)
+    for i,row in enumerate(values):
+        if len(row)>8 and row[8] is not None and row[8]>4*threshold:
+            out[i].append('Ice-like peaks')
+    return tuple(tuple(f) for f in out)
 
 
 def scan_dataset(paths, folder, stop, progress=None):
@@ -774,7 +918,8 @@ def scan_dataset(paths, folder, stop, progress=None):
                 row = dict(path=str(path), count=len(values), matched=sum(any(v is not None for v in r) for r in values),
                            medians=[float(np.median(c)) if c else None for c in cols],
                            coverage=[len(c)/max(1,len(values)) for c in cols],
-                           flags=[], error='')
+                           flags=[], error='', star_hash=hashlib.sha256(doc.raw).hexdigest(),
+                           movies={r.movie:tuple(v) for r,v in zip(doc.rows,values)})
             except Exception as exc:
                 row = dict(path=str(path), count=0, matched=0, medians=[None]*4, coverage=[0.]*4, flags=[], error=str(exc))
             rows.append(row)
@@ -797,10 +942,10 @@ class QualityWorker:
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
 
-    def request(self, path=None, sig=None, count=0, xml_folder=None, movies=(), angles=(), star_dir=None):
+    def request(self, path=None, sig=None, count=0, xml_folder=None, movies=(), angles=(), star_dir=None, doses=(), threshold=3.5, cached_values=None):
         with self.cv:
             self.generation += 1
-            self.requested = (self.generation, path, sig, count, xml_folder, movies, angles, star_dir) if path else None
+            self.requested = (self.generation, path, sig, count, xml_folder, movies, angles, star_dir, doses, threshold, cached_values) if path else None
             self.cv.notify()
             return self.generation
 
@@ -817,54 +962,56 @@ class QualityWorker:
                 self.cv.wait_for(lambda: self.closed or self.requested is not None)
                 if self.closed:
                     return
-                generation, path, sig, count, xml_folder, movies, angles, star_dir = self.requested
+                generation, path, sig, count, xml_folder, movies, angles, star_dir, doses, threshold, cached_values = self.requested
                 self.requested = None
             values, error = [], None
             stems = Counter(movie_stem(m).casefold() for m in movies)
             try:
                 if signature(path) != sig:
                     raise ReviewError('Stack changed; reload folders.')
-                cache = DiskCache()
-                image_key = cache.key('image-qc', (str(path), sig, count))
-                image_values = None
-                try:
-                    raw = cache.get(image_key)
-                    candidate = json.loads(raw) if raw is not None else None
-                    if isinstance(candidate,list) and len(candidate)==count and all(isinstance(v,list) and len(v)==4 and all(x is None or isinstance(x,(int,float)) and math.isfinite(x) for x in v) for v in candidate):
-                        image_values = candidate
-                except (ValueError, TypeError):
-                    pass
-                if image_values is None:
-                    image_values = []
-                    with mrcfile.mmap(str(path), mode='r') as m:
-                        data = m.data
-                        if (1 if data.ndim == 2 else len(data)) != count:
-                            raise ReviewError('Stack count changed; reload folders.')
-                        for i in range(count):
+                if cached_values is not None:
+                    values = list(cached_values)
+                else:
+                    cache = DiskCache()
+                    image_key = cache.key('image-qc-v18-ice2' if movies else 'image-qc', (str(path), sig, count))
+                    image_values = None
+                    try:
+                        raw = cache.get(image_key)
+                        candidate = json.loads(raw) if raw is not None else None
+                        if isinstance(candidate,list) and len(candidate)==count and all(isinstance(v,list) and len(v)==(5 if movies else 4) and all(x is None or isinstance(x,(int,float)) and math.isfinite(x) for x in v) for v in candidate):
+                            image_values = candidate
+                    except (ValueError, TypeError):
+                        pass
+                    if image_values is None:
+                        image_values = []
+                        with mrcfile.mmap(str(path), mode='r') as m:
+                            data = m.data
+                            if (1 if data.ndim == 2 else len(data)) != count:
+                                raise ReviewError('Stack count changed; reload folders.')
+                            for i in range(count):
+                                with self.cv:
+                                    if self.closed or generation != self.generation:
+                                        break
+                                image_values.append(quality_metrics(data if data.ndim == 2 else data[i], include_ice=True) if movies else quality_metrics(data if data.ndim == 2 else data[i]))
+                                with self.cv:
+                                    self.cv.wait_for(lambda: self.closed or generation != self.generation, timeout=.015)
+                        if len(image_values)==count and signature(path)==sig:
+                            cache.put(image_key,json.dumps(image_values).encode())
+                    with cache:
+                        for i, metrics in enumerate(image_values):
                             with self.cv:
                                 if self.closed or generation != self.generation:
                                     break
-                            image_values.append(quality_metrics(data if data.ndim == 2 else data[i]))
-                            with self.cv:
-                                self.cv.wait_for(lambda: self.closed or generation != self.generation, timeout=.015)
-                    if len(image_values)==count and signature(path)==sig:
-                        cache.put(image_key,json.dumps(image_values).encode())
-                with cache:
-                    for i, metrics in enumerate(image_values):
-                        with self.cv:
-                            if self.closed or generation != self.generation:
-                                break
-                        metrics = tuple(metrics)
-                        if movies:
-                            metrics += cached_xml(cache, xml_folder, movies[i], star_dir,
-                                stems[movie_stem(movies[i]).casefold()] == 1)
-                        values.append(metrics)
+                            metrics = tuple(metrics)
+                            if movies:
+                                metrics = metrics[:4] + cached_xml(cache, xml_folder, movies[i], star_dir,
+                                    stems[movie_stem(movies[i]).casefold()] == 1) + metrics[4:]
+                            values.append(metrics)
                 if signature(path) != sig:
                     raise ReviewError('Stack changed during analysis.')
                 if angles and len(values) == count:
-                    flags = quality_flags(angles, values)
-                    if movies:
-                        flags = sustained_flags(angles, values, flags, lambda: self.closed or generation != self.generation)
+                    flags = combined_flags(angles, values, doses, threshold,
+                                           lambda: self.closed or generation != self.generation, runs=bool(movies))
                     values = (values, flags)
             except Exception as exc:
                 error = str(exc)
@@ -1152,6 +1299,92 @@ def configure_appearance(root, classic=False):
     style.configure('Sash', sashthickness=5, background='#d5dee9')
 
 
+def batch_preview(snapshots, criterion, lower, upper, folder, start_lowest, stop, progress=None):
+    """Read stack headers and metadata only, never modify live Series objects or files."""
+    plans=[]
+    with DiskCache() as cache:
+        for path,stack,pending,expected in snapshots:
+            if stop.is_set(): return None
+            record=dict(path=path,source=None,pending=pending,movies=(),error='',missing=0,remaining=0,span=None,gap=None,xml_keys=[])
+            try:
+                if stack is None: raise ReviewError('No matching stack; skipped.')
+                s=Series(path,stack); s.load(start_lowest)
+                if expected is not None and s.doc.raw!=expected: raise ReviewError('tomoSTAR changed; reload first.')
+                s.rejected=set(pending); s.validate()
+                represented={r.movie for r in s.mapping}&s.present
+                eligible=represented-s.rejected
+                stems=Counter(movie_stem(r.movie).casefold() for r in s.mapping)
+                reject=[]
+                for angle,r in zip(s.angles,s.mapping):
+                    if stop.is_set(): return None
+                    if r.movie not in eligible: continue
+                    if criterion=='Angle outside range': bad=not lower<=angle<=upper
+                    elif criterion=='Dose above': bad=r.dose>upper
+                    else:
+                        fallback=stems[movie_stem(r.movie).casefold()]==1
+                        key=xml_cache_key(folder,r.movie,path.parent,fallback)
+                        value=cached_xml(cache,folder,r.movie,path.parent,fallback)[0 if criterion=='CTF resolution worse than' else 1]
+                        if key!=xml_cache_key(folder,r.movie,path.parent,fallback): raise ReviewError('XML changed during preview.')
+                        record['xml_keys'].append((r.movie,fallback,key))
+                        if value is None: record['missing']+=1; continue
+                        bad=value>upper
+                    if bad: reject.append(r.movie)
+                remaining=eligible-set(reject)
+                if not remaining: raise ReviewError('Would remove every represented retained tilt; skipped.')
+                s.doc.without(s.rejected|set(reject))
+                angles=sorted(a for a,r in zip(s.angles,s.mapping) if r.movie in remaining)
+                record.update(source=s,movies=tuple(reject),remaining=len(remaining),span=(angles[0],angles[-1]),gap=max((b-a for a,b in zip(angles,angles[1:])),default=0))
+            except Exception as exc: record['error']=str(exc)
+            plans.append(record)
+            if progress: progress(len(plans))
+    return plans
+
+
+def validate_batch(plans, series, folder):
+    """Validate every affected series before applying any in-memory selection."""
+    by_path={s.path:s for s in series}; affected=[]
+    for plan in plans:
+        if plan['error'] or not plan['movies']: continue
+        s=by_path.get(plan['path']); source=plan['source']
+        if s is None or s.stack!=source.stack or set(s.rejected or ())!=set(plan['pending']):
+            raise ReviewError('Dataset or pending selections changed after preview; preview again.')
+        source.validate()
+        if s.doc is not None:
+            s.validate()
+            if s.doc.raw!=source.doc.raw or s.stack_sig!=source.stack_sig or s.angle_sig!=source.angle_sig:
+                raise ReviewError('Loaded metadata changed; reload and preview again.')
+        for movie,fallback,key in plan['xml_keys']:
+            if xml_cache_key(folder,movie,s.path.parent,fallback)!=key:
+                raise ReviewError('XML changed after preview; preview again.')
+        source.doc.without(set(plan['pending'])|set(plan['movies']))
+        affected.append((s,source,plan['movies']))
+    return affected
+
+
+def write_csv(path,columns,rows):
+    """Write complete export atomically; do not allow accidental tomoSTAR overwrite."""
+    path=Path(path)
+    if path.suffix.lower()!='.csv': raise ReviewError('Choose a .csv output file.')
+    fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8',newline='') as f:
+            writer=csv.writer(f); writer.writerow(columns); writer.writerows(rows)
+        os.replace(tmp,path)
+    finally: Path(tmp).unlink(missing_ok=True)
+
+
+def export_history(folder,path):
+    source=folder/HISTORY_FILE; rows=[]
+    if source.exists():
+        for line in source.read_text(encoding='utf-8').splitlines():
+            event=json.loads(line)
+            prefix=[event.get(k,'') for k in ('timestamp','version','series','operation','backup','before_sha256','after_sha256')]
+            for change in event['changes'] or [{}]:
+                rows.append(prefix+[change.get(k,'') for k in ('action','movie','angle','dose')])
+    write_csv(path,('timestamp','version','series','operation','backup','before_sha256','after_sha256','action','movie','angle_deg','dose_e_A2'),rows)
+    return len(rows)
+
+
 class App:
     def __init__(self, root, tomostar='', tiltstack='', classic=False, restore_last=False):
         self.root = root
@@ -1199,6 +1432,15 @@ class App:
         self.summary = tk.StringVar(value='')
         self.classic = classic
         self.filter_var = tk.StringVar(value='All')
+        self.sort_var = tk.StringVar(value='Name')
+        self.sensitivity = tk.StringVar(value='3.5')
+        self.dose_aware = tk.BooleanVar(value=True)
+        self.qc_threshold = 3.5
+        self.qc_sort_rows = {}
+        self.qc_sort_order = None
+        self.batch_win = None
+        self.batch_job = None
+        self.batch_stop = None
         self.search_var = tk.StringVar(value='')
         self.xml_folder = tk.StringVar(value='')
         self.search_job = None
@@ -1269,6 +1511,10 @@ class App:
                                 values=('All', 'Unreviewed', 'Reviewed', 'Pending', 'Blocked'), width=14)
         selector.pack(fill='x', pady=(0, 5))
         selector.bind('<<ComboboxSelected>>', self.filter_changed)
+        sorter = ttk.Combobox(left, textvariable=self.sort_var, state='readonly',
+                              values=('Name','QC flags','Worst CTF','Highest motion'), width=14)
+        sorter.pack(fill='x', pady=(0, 5))
+        sorter.bind('<<ComboboxSelected>>', self.sort_main_qc)
         ttk.Label(left, text='Search series (Ctrl+F)', style=muted).pack(anchor='w')
         search = ttk.Frame(left)
         search.pack(fill='x', pady=(0, 5))
@@ -1342,6 +1588,9 @@ class App:
         ttk.Button(extras, text='FFT [F]', command=self.toggle_fft).pack(side='left', fill='x', expand=True)
         ttk.Button(extras, text='Quality…', command=self.open_quality).pack(side='left', fill='x', expand=True, padx=(4, 0))
         ttk.Button(right, text='Dataset QC…', command=self.open_dataset_qc).pack(fill='x', pady=(4, 0))
+        tools=ttk.Frame(right); tools.pack(fill='x',pady=(4,0))
+        ttk.Button(tools,text='Batch…',command=self.open_batch).pack(side='left',fill='x',expand=True)
+        ttk.Button(tools,text='Export…',command=self.export_dialog).pack(side='left',fill='x',expand=True,padx=(4,0))
         ttk.Button(right, text='Next flagged tilt [N]', command=self.next_flagged).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Angular cutoff…', command=self.cutoff_dialog).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Clear pending rejects', command=self.clear_rejected).pack(fill='x', pady=4)
@@ -1429,7 +1678,7 @@ class App:
         return {'version': 1, 'current': self.current.path.name if self.current else None,
                 'clip': self.clip.get(), 'invert': self.invert.get(),
                 'preload': self.preload_enabled.get(), 'start_at_lowest_dose': self.start_at_lowest_dose.get(),
-                'filter': self.filter_var.get(), 'xml_folder': self.xml_folder.get(),
+                'filter': self.filter_var.get(), 'xml_folder': self.xml_folder.get(), 'qc_threshold': self.qc_threshold, 'dose_aware': self.dose_aware.get(),
                 'records': records, 'stale': dict(self.session_stale)}
 
     def cancel_session_callbacks(self):
@@ -1492,6 +1741,10 @@ class App:
         self.invert.set(bool(data.get('invert', False)))
         self.preload_enabled.set(bool(data.get('preload', True)))
         self.start_at_lowest_dose.set(bool(data.get('start_at_lowest_dose', data.get('start_at_zero', False))))
+        self.dose_aware.set(bool(data.get('dose_aware',True)))
+        threshold=data.get('qc_threshold',3.5)
+        if isinstance(threshold,(int,float)) and math.isfinite(threshold) and 1<=threshold<=10:
+            self.qc_threshold=float(threshold); self.sensitivity.set(str(threshold))
         folder = data.get('xml_folder', '')
         self.xml_folder.set(folder if isinstance(folder, str) else '')
         filter_name = data.get('filter', 'All')
@@ -1553,6 +1806,9 @@ class App:
                 return
         self.session_suspended = True
         self.close_dataset_qc()
+        self.close_batch()
+        self.qc_sort_rows.clear(); self.qc_sort_order=None; self.sort_var.set('Name')
+        self.qc_threshold=3.5; self.sensitivity.set('3.5'); self.dose_aware.set(True)
         self.render_cache.clear(); self.contrast_cache.clear(); self.render_bytes = 0
         self.cancel_search()
         if self.search_var.get():
@@ -1611,16 +1867,36 @@ class App:
     def visible_indices(self):
         mode = self.filter_var.get()
         query = self.search_var.get().strip().casefold()
+        ordered = self.qc_order()
         if not query and mode == 'All':
-            return list(range(len(self.series)))
+            return ordered
         visible = []
-        for i, s in enumerate(self.series):
+        for i in ordered:
+            s = self.series[i]
             if query and query not in s.path.name.casefold():
                 continue
             state = self.series_status(s)
             if mode == 'All' or state == mode or (mode == 'Unreviewed' and state == 'Pending'):
                 visible.append(i)
         return visible
+
+    def qc_order(self):
+        mode=self.sort_var.get()
+        if mode=='Name' or not self.qc_sort_rows: return list(range(len(self.series)))
+        key=(mode,tuple(str(s.path) for s in self.series))
+        if self.qc_sort_order is None or self.qc_sort_order[0]!=key:
+            def rank(i):
+                r=self.qc_sort_rows.get(str(self.series[i].path))
+                v=None if r is None or r['error'] else (len(r['flags']) if mode=='QC flags' and r['matched'] else r['medians'][0 if mode=='Worst CTF' else 1] if mode!='QC flags' else None)
+                return (v is None, -(v or 0),i)
+            self.qc_sort_order=(key,sorted(range(len(self.series)),key=rank))
+        return self.qc_sort_order[1]
+
+    def sort_main_qc(self,event=None):
+        self.qc_sort_order=None
+        if self.sort_var.get()!='Name' and not self.qc_sort_rows:
+            self.status.set('Scan Dataset QC first; QC sorting uses the last completed scan.')
+        self.refresh_series(); self.schedule_preload()
 
     def cancel_search(self):
         if self.search_job is not None:
@@ -1873,7 +2149,12 @@ class App:
         target = None
         if self.preload_enabled.get() and self.current is not None:
             current_i = self.series.index(self.current)
-            i = next((i for i in self.visible_indices() if i > current_i and self.series[i].stack), None)
+            visible = self.visible_indices()
+            if current_i in visible:
+                remaining = visible[visible.index(current_i)+1:]
+            else:
+                ordered=self.qc_order(); remaining=[i for i in ordered[ordered.index(current_i)+1:] if i in visible]
+            i = next((i for i in remaining if self.series[i].stack), None)
             if i is not None:
                 s = self.series[i]
                 start = s.index if s.index >= 0 else (-1 if self.start_at_lowest_dose.get() else 0)
@@ -1925,9 +2206,14 @@ class App:
         visible = self.visible_indices()
         if self.current:
             i = self.series.index(self.current)
-            candidates = [j for j in visible if (j-i)*delta > 0]
-            if candidates:
-                self.go_series(min(candidates) if delta > 0 else max(candidates))
+            if i in visible:
+                pos=visible.index(i)+delta
+                if 0<=pos<len(visible): self.go_series(visible[pos])
+            else:
+                # Current series may have become hidden after review/filtering.
+                ordered=self.qc_order(); pos=ordered.index(i)
+                candidates=[j for j in (ordered[pos+1:] if delta>0 else ordered[:pos][::-1]) if j in visible]
+                if candidates: self.go_series(candidates[0])
         elif visible:
             self.go_series(visible[0] if delta > 0 else visible[-1])
 
@@ -2196,9 +2482,9 @@ class App:
         ttk.Button(actions, text='Next flagged [N]', command=self.next_flagged,
                    style=('TButton' if self.classic else 'Review.TButton')).pack(side='right')
         ttk.Button(actions, text='Refresh', command=self.refresh_quality).pack(side='right', padx=(0, 4))
-        self.qc_tree = self.tree(win, ('angle', 'dose', 'median', 'mad', 'hf', 'aniso', 'ctf', 'motion', 'df', 'astig', 'flags'),
-                                 ('Angle °', 'Dose', 'Median', 'MAD', 'HF fraction', 'Anisotropy', 'CTF Å', 'Motion Å/frame', 'Defocus µm', 'Astig. µm', 'Flags'),
-                                 (68, 55, 75, 75, 95, 98, 68, 132, 105, 90, 210), name='Slice', name_width=55)
+        self.qc_tree = self.tree(win, ('angle', 'dose', 'median', 'mad', 'hf', 'aniso', 'ctf', 'motion', 'df', 'astig', 'ice', 'flags'),
+                                 ('Angle °', 'Dose', 'Median', 'MAD', 'HF fraction', 'Anisotropy', 'CTF Å', 'Motion Å/frame', 'Defocus µm', 'Astig. µm', 'Ice peaks', 'Flags'),
+                                 (68, 55, 75, 75, 95, 98, 68, 132, 105, 90, 85, 210), name='Slice', name_width=55)
         hbar = ttk.Scrollbar(self.qc_tree.master, orient='horizontal', command=self.qc_tree.xview)
         self.qc_tree.configure(xscrollcommand=hbar.set)
         hbar.pack(side='bottom', fill='x', before=self.qc_tree)
@@ -2214,12 +2500,36 @@ class App:
             chooser.pack(side='left', padx=4)
             chooser.bind('<<ComboboxSelected>>', lambda e: self.draw_quality_plot())
         ttk.Button(plotbar, text='Show / hide plot', command=self.toggle_quality_plot).pack(side='left')
+        ttk.Label(plotbar,text='Threshold:').pack(side='left',padx=(8,2))
+        ttk.Spinbox(plotbar,from_=1,to=10,increment=.5,textvariable=self.sensitivity,width=5).pack(side='left')
+        ttk.Button(plotbar,text='Apply',command=self.apply_sensitivity).pack(side='left',padx=4)
+        ttk.Checkbutton(plotbar,text='Dose-aware',variable=self.dose_aware,command=self.apply_sensitivity).pack(side='left')
         self.plot_canvas = tk.Canvas(win, height=135, background='#ffffff', highlightthickness=0)
         self.plot_canvas.bind('<Configure>', lambda e: self.draw_quality_plot())
         self.plot_canvas.bind('<Button-1>', self.select_plot_tilt)
         self.plot_canvas.pack(fill='x', padx=8, before=self.qc_tree.master)
         self.qc_worker = QualityWorker()
         self.schedule_quality()
+
+    def apply_sensitivity(self):
+        try:
+            threshold=float(self.sensitivity.get())
+            if not math.isfinite(threshold) or not 1<=threshold<=10: raise ValueError()
+        except ValueError:
+            self.sensitivity.set(str(self.qc_threshold)); self.status.set('Threshold must be between 1 and 10.'); return
+        self.qc_threshold=threshold
+        key=self.quality_key(); result=self.qc_cache.get(key)
+        self.qc_cache.clear()
+        if self.qc_win is not None and key is not None:
+            self.cancel_quality(); self.qc_target=key
+            self.start_quality(cached_values=result[0] if result is not None else None)
+        if self.qc_sort_rows:
+            rows=list(self.qc_sort_rows.values())
+            for row,flags in zip(rows,dataset_flags(rows,threshold)): row['flags']=flags
+            self.qc_sort_order=None
+            if self.dataset_win is not None and self.dataset_rows: self.display_dataset_qc()
+            self.refresh_series(); self.schedule_preload()
+        self.schedule_session()
 
     def toggle_quality_plot(self):
         c = self.plot_canvas
@@ -2270,6 +2580,145 @@ class App:
             self.show(i)
             self.qc_tree.selection_set(str(i)); self.qc_tree.see(str(i))
 
+    def open_batch(self):
+        if self.batch_win is not None: self.batch_win.lift(); return
+        if not self.series: self.status.set('Load a dataset first.'); return
+        win=self.batch_win=tk.Toplevel(self.root); win.title('Batch rejection preview'); win.geometry('850x530')
+        win.transient(self.root); win.grab_set(); win.protocol('WM_DELETE_WINDOW',self.close_batch)
+        frame=ttk.Frame(win,padding=10); frame.pack(fill='x')
+        ttk.Label(frame,text='Preview only. Applying marks pending rejections; Save commits them.').pack(anchor='w')
+        controls=ttk.Frame(frame); controls.pack(fill='x',pady=6)
+        self.batch_criterion=tk.StringVar(value='Angle outside range')
+        ttk.Combobox(controls,textvariable=self.batch_criterion,values=('Angle outside range','Dose above','CTF resolution worse than','Motion above'),state='readonly',width=26).pack(side='left')
+        self.batch_lower=tk.StringVar(value='-50'); self.batch_upper=tk.StringVar(value='50')
+        ttk.Label(controls,text='Lower (angle only)').pack(side='left',padx=4)
+        ttk.Entry(controls,textvariable=self.batch_lower,width=7).pack(side='left')
+        ttk.Label(controls,text='Upper / maximum').pack(side='left',padx=4)
+        ttk.Entry(controls,textvariable=self.batch_upper,width=7).pack(side='left')
+        self.batch_scope=tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame,text='Only series matching the main search/review filter',variable=self.batch_scope).pack(anchor='w')
+        ttk.Label(frame,text='Units: angle °, dose e⁻/Å², CTF Å, motion Å/frame. Missing QC is never rejected.').pack(anchor='w')
+        actions=ttk.Frame(frame); actions.pack(fill='x',pady=5)
+        ttk.Button(actions,text='Preview',command=self.start_batch).pack(side='left')
+        ttk.Button(actions,text='Cancel / close',command=self.close_batch).pack(side='right')
+        self.batch_apply=ttk.Button(actions,text='Apply preview as pending',command=self.apply_batch,state='disabled'); self.batch_apply.pack(side='right',padx=4)
+        self.batch_status=tk.StringVar(value='Set criteria, then Preview.')
+        ttk.Label(frame,textvariable=self.batch_status,wraplength=790).pack(anchor='w')
+        self.batch_tree=self.tree(win,('reject','remaining','range','gap','missing','error'),('New rejects','Retained','Range °','Max gap °','Missing QC','Status'),(85,65,95,85,80,240),'Series',120)
+        self.batch_plans=None
+
+    def start_batch(self):
+        try:
+            upper=float(self.batch_upper.get()); criterion=self.batch_criterion.get()
+            lower=float(self.batch_lower.get()) if criterion=='Angle outside range' else 0.
+            if not math.isfinite(upper) or not math.isfinite(lower) or lower>upper: raise ValueError()
+        except ValueError:
+            self.batch_status.set('Invalid finite range or maximum.'); return
+        if self.batch_stop is not None: self.batch_stop.set()
+        if self.batch_job is not None: self.root.after_cancel(self.batch_job)
+        selected=[self.series[i] for i in self.visible_indices()] if self.batch_scope.get() else self.series
+        snapshots=[(s.path,s.stack,frozenset(s.rejected or ()),s.doc.raw if s.doc else None) for s in selected]
+        stop=self.batch_stop=threading.Event(); results=self.batch_results=queue.Queue()
+        folder=self.batch_folder=self.xml_folder.get(); start=self.start_at_lowest_dose.get()
+        self.batch_settings=(self.batch_criterion.get(),self.batch_lower.get(),self.batch_upper.get(),self.batch_scope.get())
+        self.batch_plans=None; self.batch_apply.state(['disabled']); self.batch_tree.delete(*self.batch_tree.get_children())
+        self.batch_status.set(f'Previewing {len(snapshots)} series…')
+        def work():
+            try: result=batch_preview(snapshots,criterion,lower,upper,folder,start,stop,lambda n:results.put(('progress',n)))
+            except Exception as exc: results.put(('error',str(exc))); return
+            results.put(('done',result))
+        threading.Thread(target=work,daemon=True).start()
+        self.batch_job=self.root.after(100,lambda:self.poll_batch(len(snapshots)))
+
+    def poll_batch(self,total):
+        self.batch_job=None
+        if self.batch_win is None: return
+        while True:
+            try: kind,result=self.batch_results.get_nowait()
+            except queue.Empty: break
+            if kind=='error': self.batch_status.set(result); return
+            if kind=='done':
+                if result is None: return
+                self.batch_plans=result
+                for r in result:
+                    span=r['span']; label=f'{span[0]:g}…{span[1]:g}' if span else '—'
+                    self.batch_tree.insert('','end',text=r['path'].stem,values=(len(r['movies']),r['remaining'],label,f'{r["gap"]:g}' if r['gap'] is not None else '—',r['missing'],r['error'] or 'OK'))
+                count=sum(len(r['movies']) for r in result); skipped=sum(bool(r['error']) for r in result)
+                self.batch_status.set(f'{count} new pending tilts in {sum(bool(r["movies"]) for r in result)} series; {skipped} skipped. Inspect coverage before applying. Preview is a snapshot.')
+                if count: self.batch_apply.state(['!disabled'])
+                return
+            self.batch_status.set(f'Previewing {result}/{total} series…')
+        self.batch_job=self.root.after(100,lambda:self.poll_batch(total))
+
+    def apply_batch(self):
+        if self.batch_plans is None: return
+        try:
+            if self.batch_settings!=(self.batch_criterion.get(),self.batch_lower.get(),self.batch_upper.get(),self.batch_scope.get()): raise ReviewError('Criteria changed; preview again.')
+            if self.batch_folder!=self.xml_folder.get(): raise ReviewError('XML folder changed; preview again.')
+            planned=[r for r in self.batch_plans if not r['error'] and r['movies']]
+        except Exception as exc:
+            self.batch_status.set(str(exc)); self.batch_apply.state(['disabled']); return
+        count=sum(len(r['movies']) for r in planned)
+        if not count or not messagebox.askyesno(APP,f'Mark {count} tilts in {len(planned)} series as pending rejections? Nothing is saved yet.',parent=self.batch_win): return
+        try: affected=validate_batch(self.batch_plans,self.series,self.batch_folder)
+        except Exception as exc:
+            self.batch_status.set(str(exc)); self.batch_apply.state(['disabled']); return
+        for s,source,movies in affected:
+            if s.doc is None:
+                for key in ('doc','mapping','angles','from_backup','stack_sig','angle_sig','index','rejected'):
+                    setattr(s,key,getattr(source,key))
+            self.undo_history.append(UndoAction('pending_batch',s,reviewed=s.reviewed,movies=movies))
+            s.rejected.update(movies); s.reviewed=False
+        if self.review_store is not None:
+            try: self.review_store.clear_many(s for s,_,_ in affected)
+            except Exception as exc: messagebox.showwarning(APP,f'Pending selections applied; review marks could not be persisted: {exc}',parent=self.batch_win)
+        self.close_batch()
+        if self.mrc is not None: self.refresh_tilts(); self.update_info()
+        else: self.refresh_series()
+        self.schedule_session(); self.schedule_preload()
+        self.status.set(f'Marked {count} tilts in {len(affected)} series. Undo per series; Save all pending to commit.')
+
+    def close_batch(self):
+        if self.batch_stop is not None: self.batch_stop.set(); self.batch_stop=None
+        if self.batch_job is not None: self.root.after_cancel(self.batch_job); self.batch_job=None
+        if self.batch_win is not None: self.batch_win.destroy(); self.batch_win=None
+        self.batch_plans=None
+        self.batch_results=None
+
+    def export_dialog(self):
+        if self.loaded_folders is None: self.status.set('Load a dataset first.'); return
+        choice=messagebox.askyesnocancel(APP,'Export current active tilts with available QC snapshots?\nYes: tilt CSV. No: committed curation history CSV. Cancel: neither.',parent=self.root)
+        if choice is None: return
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension='.csv',filetypes=[('CSV','*.csv')],initialfile='curation.csv' if choice else 'curation_history.csv')
+        if not path: return
+        try:
+            count=self.export_tilts(path) if choice else export_history(self.loaded_folders[0],path)
+            self.status.set(f'Exported {count} rows to {path}')
+        except Exception as exc: messagebox.showerror(APP,f'Export failed: {exc}',parent=self.root)
+
+    def export_tilts(self,path):
+        rows=[]
+        for s in self.series:
+            doc=Tomostar.read(s.path); digest=hashlib.sha256(doc.raw).hexdigest()
+            valid=s.doc is not None and s.doc.raw==doc.raw
+            if valid: s.validate()
+            if s.rejected and not valid: raise ReviewError(f'{s.path.name} changed; resolve pending edits before exporting.')
+            represented={r.movie for r in s.mapping} if valid else set()
+            scan=self.qc_sort_rows.get(str(s.path),{}); xml=scan.get('movies',{}) if scan.get('star_hash')==digest else {}
+            cached={}
+            if valid:
+                key=(s.stack,s.stack_sig,s.angle_sig,len(s.mapping),self.xml_folder.get(),tuple(r.movie for r in s.mapping),s.path.parent)
+                result=self.qc_cache.get(key)
+                if result is not None: cached={r.movie:(v,f) for r,v,f in zip(s.mapping,*result)}
+            for r in doc.rows:
+                state='Pending rejection' if r.movie in (s.rejected or ()) else 'Retained'
+                coverage='Yes' if r.movie in represented else 'No' if valid else 'Unknown'
+                metrics,flags=cached.get(r.movie,((None,)*4+tuple(xml.get(r.movie,(None,)*4))+(None,),()))
+                provenance='Per-tilt QC snapshot' if r.movie in cached else 'Dataset XML snapshot' if r.movie in xml else 'Not analysed'
+                rows.append((s.path.name,r.movie,r.angle,r.dose,state,coverage,s.reviewed,digest,provenance,APP,self.qc_threshold,self.dose_aware.get(),*metrics,', '.join(flags)))
+        write_csv(path,('series','movie','angle_deg','dose_e_A2','state','represented_in_stack','reviewed','tomostar_sha256','qc_source','version','threshold','dose_aware',*QC_NAMES,'flags'),rows)
+        return len(rows)
+
     def open_dataset_qc(self):
         if self.dataset_win is not None:
             self.dataset_win.lift(); return
@@ -2319,7 +2768,10 @@ class App:
             except queue.Empty: break
             if kind=='done':
                 if value is not None:
-                    self.dataset_rows=value; self.display_dataset_qc()
+                    for row,flags in zip(value,dataset_flags(value,self.qc_threshold)): row['flags']=flags
+                    self.dataset_rows=value
+                    self.qc_sort_rows={r['path']:r for r in value}; self.qc_sort_order=None
+                    self.display_dataset_qc(); self.sort_main_qc() if self.sort_var.get()!='Name' else None
                     self.dataset_title.set(f'{len(value)} series • {sum(bool(r["flags"]) for r in value)} flagged • On-disk rows only; refresh after edits. Double-click to inspect.')
                 return
             self.dataset_title.set(f'Scanning {value}/{total} series…')
@@ -2369,6 +2821,11 @@ class App:
             self.set_xml_folder(folder)
 
     def set_xml_folder(self, folder):
+        if folder!=self.xml_folder.get():
+            self.qc_sort_rows.clear(); self.qc_sort_order=None
+            if self.dataset_win is not None:
+                self.cancel_dataset_qc(); self.dataset_rows=[]; self.display_dataset_qc()
+            self.refresh_series(); self.schedule_preload()
         self.xml_folder.set(folder)
         self.refresh_quality()
         self.schedule_session()
@@ -2438,13 +2895,14 @@ class App:
         self.qc_title.set(f'{self.current.path.stem} — analysis queued…')
         self.qc_job = self.root.after(350, self.start_quality)
 
-    def start_quality(self):
+    def start_quality(self,cached_values=None):
         self.qc_job = None
         key = self.qc_target
         if self.qc_win is None or key is None or key != self.quality_key():
             return
         path, sig, _, count, folder, movies, star_dir = key
-        generation = self.qc_worker.request(path, sig, count, folder, movies, tuple(self.current.angles), star_dir)
+        generation = self.qc_worker.request(path, sig, count, folder, movies, tuple(self.current.angles), star_dir,
+                                            tuple(r.dose for r in self.current.mapping) if self.dose_aware.get() else (), self.qc_threshold, cached_values)
         self.qc_title.set(f'{self.current.path.stem} — analysing {count} tilts in background…')
         self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
 
@@ -2482,7 +2940,7 @@ class App:
             self.qc_tree.insert('', 'end', iid=str(i), text=str(i+1),
                                 values=(f'{s.angles[i]:+.2f}', f'{s.mapping[i].dose:.2f}', *formatted, ', '.join(names)),
                                 tags=('Flagged',) if names else ())
-        matched = sum(any(v is not None for v in row[4:]) for row in values)
+        matched = sum(any(v is not None for v in row[4:8]) for row in values)
         self.qc_title.set(f'{s.path.stem} — {len(values)} tilts analysed, {sum(bool(f) for f in self.qc_flags)} flagged; '
                           f'Warp metrics available for {matched}/{len(values)}. Heuristic, not automatic rejection.')
         self.refresh_tilts()
@@ -2771,6 +3229,7 @@ class App:
     def shutdown(self):
         self.cancel_search()
         self.close_dataset_qc()
+        self.close_batch()
         self.flush_session()
         if self.session_writer is not None:
             self.session_writer.close()
