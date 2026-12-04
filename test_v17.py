@@ -93,6 +93,13 @@ class NewQC(unittest.TestCase):
                 self.assertEqual(item,app.canvas.find_withtag('tilt-image'))
                 self.assertIsNot(old,app.photo)
             app.open_quality(); self.assertTrue(wait(lambda: len(app.qc_tree.get_children())==13 and bool(getattr(app,'plot_points',[]))))
+            self.assertEqual(app.plot_axis.get(), 'Dose')
+            def plot_labels():
+                c = app.plot_canvas
+                return [c.itemcget(i, 'text') for i in c.find_all() if c.type(i) == 'text']
+            self.assertIn('Accumulated dose (e⁻/Å²)', plot_labels())
+            app.plot_axis.set('Angle'); app.draw_quality_plot()
+            self.assertIn('Tilt angle (°)', plot_labels())
             app.plot_axis.set('Dose'); app.draw_quality_plot(); x,y,i=app.plot_points[4]
             app.select_plot_tilt(SimpleNamespace(x=x,y=y)); self.assertEqual(app.current.index,4)
             app.close_quality(); app.open_dataset_qc(); self.assertTrue(wait(lambda: len(app.dataset_tree.get_children())==1))
