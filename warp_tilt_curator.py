@@ -2376,6 +2376,7 @@ class App:
             self.update_inline_qc()
         self.tilt_tree.selection_set(str(i))
         self.tilt_tree.see(str(i))
+        self.sync_quality_selection()
         self.update_info()
         self.schedule_render()
         self.schedule_fft()
@@ -2715,7 +2716,6 @@ class App:
         x,y,i=min(self.plot_points,key=lambda p:(p[0]-event.x)**2+(p[1]-event.y)**2)
         if (x-event.x)**2+(y-event.y)**2 <= 144:
             self.show(i)
-            self.qc_tree.selection_set(str(i)); self.qc_tree.see(str(i))
 
     def open_batch(self):
         if self.batch_win is not None: self.batch_win.lift(); return
@@ -3238,16 +3238,32 @@ class App:
             self.qc_tree.insert('', 'end', iid=str(i), text=str(i+1),
                                 values=(f'{s.angles[i]:+.2f}', f'{s.mapping[i].dose:.2f}', *formatted, ', '.join(names)),
                                 tags=('Flagged',) if names else ())
+        self.sync_quality_selection()
         matched = sum(any(v is not None for v in row[4:8]) for row in values)
         self.qc_title.set(f'{s.path.stem} - {len(values)} tilts analysed, {sum(bool(f) for f in self.qc_flags)} flagged; '
                           f'Warp metrics available for {matched}/{len(values)}. Heuristic, not automatic rejection.')
         self.refresh_tilts()
 
+    def sync_quality_selection(self):
+        """Follow the main viewer without stealing keyboard focus or rerunning QC."""
+        if self.qc_win is None or self.plot_values is None or not self.qc_ready():
+            return
+        iid = str(self.current.index)
+        tree = self.qc_tree
+        if not tree.exists(iid):
+            return
+        if tree.selection() != (iid,):
+            tree.selection_set(iid)
+        tree.focus(iid)
+        tree.see(iid)
+
     def select_quality_tilt(self, event=None):
-        if self.qc_target != self.quality_key() or self.mrc is None:
+        if self.qc_win is None or self.plot_values is None or not self.qc_ready():
             return
         sel = self.qc_tree.selection()
-        if sel:
+        # Programmatic selection generates a queued TreeviewSelect event too.
+        # Ignore it if the viewer is already on that slice.
+        if sel and int(sel[0]) != self.current.index:
             self.show(int(sel[0]))
 
     def close_quality(self):
