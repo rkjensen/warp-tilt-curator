@@ -4,9 +4,13 @@ The preview branch adds opt-in main-view QC controls, reason-specific tilt filte
 
 The assistant is off by default at every launch. No new dependencies. Only one per-tilt QC worker is used, including when both the toolbar and detailed QC window are open. Disabling QC assist restores the full tilt list and original controls; cached results remain usable as before. Dataset QC snapshots are not live, and a series without usable measurements is not classified as good. Threshold/model changes use cached measurements when available; refresh revalidates input signatures. Outlier flags remain unvalidated heuristics, not scientific ground truth.
 
+## Linked selection
+
+The detailed Quality table follows the current tilt in the main viewer, highlights its row and scrolls it into view. Selecting a table row or a plot point still navigates the main viewer. Synchronization does not steal keyboard focus or trigger additional QC work, and works whether or not inline QC assist is enabled. After analysis or a series change, the table highlights the tilt currently displayed.
+
 ## Verification
 
-Linux/Xvfb, synthetic test stacks: 58 tests (55 existing + 3 new). New tests cover opt-in behavior, filter composition, retained selection, original manual navigation, no implicit metadata edits, undo, reason-specific navigation, reuse of measurements, cancellation and sharing the worker with the detailed window.
+Linux/Xvfb, synthetic test stacks: 59 tests (55 existing + 4 new). New tests cover opt-in behavior, filter composition, retained selection, original manual navigation, no implicit metadata edits, undo, reason-specific navigation, reuse of measurements, cancellation and sharing the worker with the detailed window.
 
 ```bash
 xvfb-run -a python -m unittest -v test_curator test_gui test_workflow test_qc test_v17 test_v18 test_font_compat test_qc_assist
