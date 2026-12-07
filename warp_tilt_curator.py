@@ -29,7 +29,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 import numpy as np
 import mrcfile
 
-APP = 'Warp Tilt Curator v1.8.1'
+APP = 'Warp Tilt Curator v1.8.2'
 REVIEW_FILE = '.warp_tilt_curator_reviews.json'
 PRELOAD_BYTES = 128 * 1024**2
 BACKUPS = 'tomostar_backups'
@@ -1505,6 +1505,15 @@ class App:
         self.xml_folder = tk.StringVar(value='')
         self.search_job = None
         self.qc_flags = ()
+        # Session-only opt-in. Never start QC just by opening a dataset.
+        self.qc_assist = tk.BooleanVar(value=False)
+        self.qc_tilt_filter = tk.StringVar(value='All tilts')
+        self.qc_series_filter = tk.StringVar(value='All series')
+        self.qc_inline_status = tk.StringVar(value='No series loaded')
+        self.qc_inline_reason = tk.StringVar(value='')
+        self.qc_series_note = tk.StringVar(value='Dataset QC not scanned')
+        self._qc_notice = 'QC not run'
+        self._tilt_ids = ()
         self._tree_ids = ()
         self._tree_states = {}
         self._visible_ids = ()
@@ -1611,6 +1620,7 @@ class App:
         ttk.Label(middle, textvariable=self.info, style=section, wraplength=600).pack(anchor='w', pady=(0, 5))
         self.canvas = tk.Canvas(middle, bg='#14171c', highlightthickness=2, highlightbackground='#505761')
         self.canvas.pack(fill='both', expand=True)
+        self._qc_canvas_height = self.canvas.cget('height')
         self.canvas.bind('<Configure>', lambda e: self.schedule_render())
         self.canvas.bind('<MouseWheel>', lambda e: self.change_zoom(1.25 if e.delta > 0 else .8))
         self.canvas.bind('<Button-4>', lambda e: self.change_zoom(1.25))
@@ -1636,7 +1646,48 @@ class App:
         nav.pack(fill='x', pady=(0, 4))
         for txt, fn in [('Previous tilt', lambda: self.step(-1)), ('Reject [D]', lambda: self.mark(True, True)), ('Keep [K]', lambda: self.mark(False, True)), ('Next tilt', lambda: self.step(1))]:
             ttk.Button(nav, text=txt, command=fn, style=('TButton' if self.classic else {'Reject [D]': 'Reject.TButton', 'Keep [K]': 'Keep.TButton'}.get(txt, 'TButton'))).pack(side='left', fill='x', expand=True, padx=2)
-        ttk.Label(right, text='Stack slices', style=section).pack(anchor='w', pady=(0, 5))
+        slice_header = ttk.Frame(right)
+        slice_header.pack(fill='x', pady=(0, 5))
+        ttk.Label(slice_header, text='Stack slices', style=section).pack(side='left')
+        self.qc_assist_check = ttk.Checkbutton(slice_header, text='QC assist', variable=self.qc_assist,
+                                              command=self.toggle_qc_assist)
+        self.qc_assist_check.pack(side='right')
+        # Keep the optional toolbar in the flexible central pane, not in the
+        # already crowded stack/action column. It takes no space while off.
+        self.qc_inline = ttk.Frame(middle)
+        top_qc = ttk.Frame(self.qc_inline)
+        top_qc.pack(fill='x')
+        ttk.Label(top_qc, textvariable=self.qc_inline_status, style=section).pack(side='left', padx=(0, 8))
+        ttk.Button(top_qc, text='Refresh', width=8, command=self.refresh_quality).pack(side='right')
+        ttk.Label(top_qc, textvariable=self.qc_inline_reason, style=muted,
+                  wraplength=285).pack(side='left', fill='x', expand=True)
+        filters = ttk.Frame(self.qc_inline)
+        filters.pack(fill='x', pady=(3, 0))
+        ttk.Label(filters, text='Tilts').grid(row=0, column=0, sticky='w', padx=(0, 4))
+        self.qc_filter_box = ttk.Combobox(filters, textvariable=self.qc_tilt_filter,
+                                          values=('All tilts', 'Flagged retained', *(f'Flag: {n}' for n in QC_NAMES),
+                                                  'Pending rejects', 'Removed', 'Unflagged retained'),
+                                          state='readonly', width=15)
+        self.qc_filter_box.grid(row=0, column=1, sticky='ew', padx=(0, 8))
+        self.qc_filter_box.bind('<<ComboboxSelected>>', self.qc_tilt_filter_changed)
+        ttk.Label(filters, text='Series').grid(row=0, column=2, sticky='w', padx=(0, 4))
+        qc_series = ttk.Combobox(filters, textvariable=self.qc_series_filter,
+                                 values=('All series', 'Flagged series', 'Scanned, no flags', 'No usable QC'),
+                                 state='readonly', width=15)
+        qc_series.grid(row=0, column=3, sticky='ew')
+        qc_series.bind('<<ComboboxSelected>>', self.qc_series_changed)
+        filters.columnconfigure(1, weight=1); filters.columnconfigure(3, weight=1)
+        tuning = ttk.Frame(self.qc_inline)
+        tuning.pack(fill='x', pady=(3, 5))
+        ttk.Label(tuning, text='Threshold').pack(side='left')
+        spin = ttk.Spinbox(tuning, from_=1, to=10, increment=.5, textvariable=self.sensitivity, width=4)
+        spin.pack(side='left', padx=3)
+        spin.bind('<Return>', self.apply_sensitivity_event)
+        ttk.Button(tuning, text='Apply', width=6, command=self.apply_sensitivity).pack(side='left', padx=(0, 6))
+        ttk.Checkbutton(tuning, text='Dose-aware', variable=self.dose_aware,
+                        command=self.apply_sensitivity).pack(side='left')
+        ttk.Label(tuning, textvariable=self.qc_series_note, style=muted,
+                  wraplength=180).pack(side='right')
         self.tilt_tree = self.tree(right, ('angle', 'state', 'dose'), ('Angle °', 'State', 'Dose'), (65, 75, 58), name='Slice', name_width=45)
         self.tilt_tree.bind('<<TreeviewSelect>>', self.select_tilt)
         self.tilt_tree.bind('<Double-Button-1>', lambda e: self.toggle())
@@ -1651,7 +1702,11 @@ class App:
         tools=ttk.Frame(right); tools.pack(fill='x',pady=(4,0))
         ttk.Button(tools,text='Batch...',command=self.open_batch).pack(side='left',fill='x',expand=True)
         ttk.Button(tools,text='Export...',command=self.export_dialog).pack(side='left',fill='x',expand=True,padx=(4,0))
-        ttk.Button(right, text='Next flagged tilt [N]', command=self.next_flagged).pack(fill='x', pady=(4, 0))
+        flag_nav = ttk.Frame(right)
+        flag_nav.pack(fill='x', pady=(4, 0))
+        self.previous_flagged_button = ttk.Button(flag_nav, text='Prev flag', command=self.previous_flagged)
+        self.next_flagged_button = ttk.Button(flag_nav, text='Next flagged tilt [N]', command=self.next_flagged)
+        self.next_flagged_button.pack(side='right', fill='x', expand=True)
         ttk.Button(right, text='Angular cutoff...', command=self.cutoff_dialog).pack(fill='x', pady=(4, 0))
         ttk.Button(right, text='Clear pending rejects', command=self.clear_rejected).pack(fill='x', pady=4)
         if not self.classic:
@@ -1871,6 +1926,7 @@ class App:
         self.close_dataset_qc()
         self.close_batch()
         self.qc_sort_rows.clear(); self.qc_sort_order=None; self.sort_var.set('Name')
+        self.qc_tilt_filter.set('All tilts'); self.qc_series_filter.set('All series')
         self.qc_threshold=3.5; self.sensitivity.set('3.5'); self.dose_aware.set(True)
         self.render_cache.clear(); self.contrast_cache.clear(); self.render_bytes = 0
         self.cancel_search()
@@ -1931,12 +1987,15 @@ class App:
         mode = self.filter_var.get()
         query = self.search_var.get().strip().casefold()
         ordered = self.qc_order()
-        if not query and mode == 'All':
+        qc_mode = self.qc_series_filter.get() if self.qc_assist.get() else 'All series'
+        if not query and mode == 'All' and qc_mode == 'All series':
             return ordered
         visible = []
         for i in ordered:
             s = self.series[i]
             if query and query not in s.path.name.casefold():
+                continue
+            if qc_mode != 'All series' and not self.qc_series_matches(s, qc_mode):
                 continue
             state = self.series_status(s)
             if mode == 'All' or state == mode or (mode == 'Unreviewed' and state == 'Pending'):
@@ -2004,7 +2063,7 @@ class App:
         visible = self.visible_indices()
         if not visible:
             self.clear_view()
-            self.status.set('No tilt series match the search and review filter.')
+            self.status.set('No tilt series match the active filters.')
         elif self.current is None or self.series.index(self.current) not in visible:
             self.go_series(visible[0])
         self.schedule_preload()
@@ -2028,7 +2087,7 @@ class App:
     def clear_view(self):
         self.close_stack()
         self.current = None
-        self.tilt_tree.delete(*self.tilt_tree.get_children())
+        self.clear_tilt_rows()
         self.canvas.delete('all')
         self.info.set('No series loaded')
         self.details.set('')
@@ -2113,6 +2172,8 @@ class App:
         self.reviewed_var.set(bool(self.current and self.current.reviewed and not self.current.problem))
         self.review_check.state(['!disabled'] if self.current and self.mrc is not None else ['disabled'])
         self.undo_button.state(['!disabled'] if self.undo_history else ['disabled'])
+        if self.qc_assist.get():
+            self.update_qc_series_note()
 
     def select_series(self, event=None):
         sel = self.series_tree.selection()
@@ -2129,13 +2190,14 @@ class App:
         self.current = s
         if str(i) not in self._visible_ids:
             self.filter_var.set('All')  # explicit undo/restore must be visible
+            self.qc_series_filter.set('All series')
             if self.search_var.get():
                 self.search_var.set('')
                 self.cancel_search()
             self.refresh_series()
         self.series_tree.selection_set(str(i))
         self.series_tree.see(str(i))
-        self.tilt_tree.delete(*self.tilt_tree.get_children())
+        self.clear_tilt_rows()
         self.zoom, self.center, self.fixed = 1., (.5, .5), None
         self.lock.set(False)
         try:
@@ -2158,6 +2220,7 @@ class App:
             s.problem = ''
             for j in range(len(s.mapping)):
                 self.tilt_tree.insert('', 'end', iid=str(j), text=str(j + 1))
+            self._tilt_ids = tuple(str(j) for j in range(len(s.mapping)))
             self.refresh_tilts()
             self.show(s.index)
             missing = len(s.present - {r.movie for r in s.mapping})
@@ -2289,6 +2352,8 @@ class App:
             flagged = state == 'Keep' and i < len(self.qc_flags) and bool(self.qc_flags[i])
             self.tilt_tree.item(str(i), values=(f'{s.angles[i]:+.2f}', 'Keep !' if flagged else state, f'{row.dose:.2f}'),
                                 tags=('Flagged' if flagged else state,))
+        if self.qc_assist.get():
+            self.update_inline_qc()
         self.refresh_series()
         self.update_montage_labels()
         if self.plot_canvas is not None:
@@ -2307,6 +2372,8 @@ class App:
             return
         s = self.current
         s.index = i
+        if self.qc_assist.get():
+            self.update_inline_qc()
         self.tilt_tree.selection_set(str(i))
         self.tilt_tree.see(str(i))
         self.update_info()
@@ -2571,8 +2638,13 @@ class App:
         self.plot_canvas.bind('<Configure>', lambda e: self.draw_quality_plot())
         self.plot_canvas.bind('<Button-1>', self.select_plot_tilt)
         self.plot_canvas.pack(fill='x', padx=8, before=self.qc_tree.master)
-        self.qc_worker = QualityWorker()
+        if self.qc_worker is None:
+            self.qc_worker = QualityWorker()
         self.schedule_quality()
+
+    def apply_sensitivity_event(self, event=None):
+        self.apply_sensitivity()
+        return 'break'
 
     def apply_sensitivity(self):
         try:
@@ -2583,8 +2655,10 @@ class App:
         self.qc_threshold=threshold
         key=self.quality_key(); result=self.qc_cache.get(key)
         self.qc_cache.clear()
-        if self.qc_win is not None and key is not None:
+        if self.qc_active() and key is not None:
             self.cancel_quality(); self.qc_target=key
+            if self.mrc is not None:
+                self.refresh_tilts()
             self.start_quality(cached_values=result[0] if result is not None else None)
         if self.qc_sort_rows:
             rows=list(self.qc_sort_rows.values())
@@ -2834,7 +2908,9 @@ class App:
                     for row,flags in zip(value,dataset_flags(value,self.qc_threshold)): row['flags']=flags
                     self.dataset_rows=value
                     self.qc_sort_rows={r['path']:r for r in value}; self.qc_sort_order=None
-                    self.display_dataset_qc(); self.sort_main_qc() if self.sort_var.get()!='Name' else None
+                    self.display_dataset_qc()
+                    if self.sort_var.get() != 'Name' or self.qc_assist.get():
+                        self.sort_main_qc()
                     self.dataset_title.set(f'{len(value)} series | {sum(bool(r["flags"]) for r in value)} flagged | On-disk rows only; refresh after edits. Double-click to inspect.')
                 return
             self.dataset_title.set(f'Scanning {value}/{total} series...')
@@ -2886,6 +2962,7 @@ class App:
     def set_xml_folder(self, folder):
         if folder!=self.xml_folder.get():
             self.qc_sort_rows.clear(); self.qc_sort_order=None
+            self.qc_series_filter.set('All series')
             if self.dataset_win is not None:
                 self.cancel_dataset_qc(); self.dataset_rows=[]; self.display_dataset_qc()
             self.refresh_series(); self.schedule_preload()
@@ -2897,24 +2974,175 @@ class App:
         self.qc_cache.clear()
         self.schedule_quality()
 
+    def qc_active(self):
+        return self.qc_win is not None or self.qc_assist.get()
+
+    def qc_ready(self):
+        return (self.mrc is not None and self.qc_target is not None and
+                self.qc_target == self.quality_key() and
+                len(self.qc_flags) == len(self.current.mapping))
+
+    def qc_notice(self, message):
+        self._qc_notice = 'QC failed - see status' if message.startswith('QC failed:') else message
+        if self.qc_assist.get() and message.startswith('QC failed:'):
+            self.status.set(message)
+        if self.qc_win is not None:
+            self.qc_title.set(f'{self.current.path.stem} - {message}' if self.mrc is not None else message)
+        if self.qc_assist.get():
+            self.update_inline_qc()
+
+    def qc_series_matches(self, s, mode):
+        row = self.qc_sort_rows.get(str(s.path))
+        usable = bool(row and not row.get('error') and row.get('matched'))
+        flagged = usable and bool(row.get('flags'))
+        return (mode == 'All series' or
+                (mode == 'Flagged series' and flagged) or
+                (mode == 'Scanned, no flags' and usable and not flagged) or
+                (mode == 'No usable QC' and not usable))
+
+    def update_qc_series_note(self):
+        scanned = sum(str(s.path) in self.qc_sort_rows for s in self.series)
+        flagged = sum(self.qc_series_matches(s, 'Flagged series') for s in self.series) if scanned else 0
+        self.qc_series_note.set(f'Dataset QC snapshot: {flagged} flagged' if scanned else
+                                'Dataset QC not scanned')
+
+    def qc_series_changed(self, event=None):
+        self.filter_changed()
+        self.canvas.focus_set()
+
+    def clear_tilt_rows(self):
+        # Treeview detaches filtered rows; delete them too before IDs are reused.
+        ids = self._tilt_ids or self.tilt_tree.get_children()
+        if ids:
+            self.tilt_tree.delete(*ids)
+        self._tilt_ids = ()
+
+    def qc_candidates(self):
+        if not self.qc_ready():
+            return []
+        reason = self.qc_tilt_filter.get().removeprefix('Flag: ') if self.qc_assist.get() else 'All tilts'
+        s = self.current
+        retained = s.present - s.rejected
+        return [i for i, names in enumerate(self.qc_flags)
+                if names and s.mapping[i].movie in retained and
+                (reason not in QC_NAMES or reason in names)]
+
+    def update_inline_qc(self):
+        if not self.qc_assist.get():
+            return
+        if self.mrc is None or self.current is None:
+            self.qc_inline_status.set('No validated tilt series')
+            self.qc_inline_reason.set('')
+            self.previous_flagged_button.state(['disabled'])
+            self.next_flagged_button.state(['disabled'])
+            return
+        s = self.current
+        ready = self.qc_ready()
+        mode = self.qc_tilt_filter.get()
+        selected_reason = mode.removeprefix('Flag: ')
+        present, rejected = s.present, s.rejected
+        states = ['Removed' if r.movie not in present else 'Reject' if r.movie in rejected else 'Keep'
+                  for r in s.mapping]
+        if ready:
+            count = sum(bool(names) and state == 'Keep' for names, state in zip(self.qc_flags, states))
+            self.qc_inline_status.set(f'{count} flagged / {states.count("Keep")} retained')
+            names = self.qc_flags[s.index]
+            reason = 'Current: ' + (', '.join(names) if names else 'no flags')
+        else:
+            self.qc_inline_status.set(self._qc_notice)
+            reason = 'Current: QC not ready'
+        def matches(i):
+            if mode == 'Pending rejects': return states[i] == 'Reject'
+            if mode == 'Removed': return states[i] == 'Removed'
+            if not ready or mode == 'All tilts': return True
+            if mode == 'Unflagged retained': return states[i] == 'Keep' and not self.qc_flags[i]
+            return states[i] == 'Keep' and bool(self.qc_flags[i]) and (selected_reason not in QC_NAMES or selected_reason in self.qc_flags[i])
+        matching = {i for i in range(len(states)) if matches(i)}
+        visible = tuple(str(i) for i in range(len(states)) if i in matching or i == s.index)
+        if visible != self.tilt_tree.get_children():
+            self.tilt_tree.set_children('', *visible)
+            self.tilt_tree.see(str(s.index))
+        suffix = '' if mode == 'All tilts' else f' | {len(matching)} match'
+        if not ready and mode not in ('All tilts', 'Pending rejects', 'Removed'):
+            suffix = ' | Filter waiting for QC'
+        elif s.index not in matching:
+            suffix += ' (+ current)'
+        self.qc_inline_reason.set(reason + suffix)
+        enabled = ['!disabled'] if self.qc_candidates() else ['disabled']
+        self.previous_flagged_button.state(enabled)
+        self.next_flagged_button.state(enabled)
+
+    def qc_tilt_filter_changed(self, event=None):
+        self.update_inline_qc()
+        self.canvas.focus_set()
+
+    def toggle_qc_assist(self):
+        if self.qc_assist.get():
+            self.qc_inline.pack(fill='x', before=self.canvas)
+            self.tilt_tree.configure(height=1)
+            self.series_tree.configure(height=1)
+            self.canvas.configure(height=1)
+            self.previous_flagged_button.pack(side='left', fill='x', expand=True, padx=(0, 3))
+            self.next_flagged_button.configure(text='Next flag [N]')
+            self.update_qc_series_note()
+            self.schedule_quality()
+        else:
+            self.qc_inline.pack_forget()
+            self.tilt_tree.configure(height=4)
+            self.series_tree.configure(height=4)
+            self.canvas.configure(height=self._qc_canvas_height)
+            self.previous_flagged_button.pack_forget()
+            self.next_flagged_button.configure(text='Next flagged tilt [N]')
+            self.next_flagged_button.state(['!disabled'])
+            self.qc_tilt_filter.set('All tilts')
+            self.qc_series_filter.set('All series')
+            if self._tilt_ids:
+                self.tilt_tree.set_children('', *self._tilt_ids)
+                if self.mrc is not None:
+                    self.tilt_tree.selection_set(str(self.current.index))
+                    self.tilt_tree.see(str(self.current.index))
+            if self.qc_win is None:
+                self.close_quality()
+                if self.mrc is not None:
+                    self.refresh_tilts()
+            self.refresh_series()
+            if self.current is None and self.visible_indices():
+                self.filter_changed()
+            else:
+                self.schedule_preload()
+        self.canvas.focus_set()
+
     def next_flagged(self):
+        self.navigate_flagged(1)
+
+    def previous_flagged(self):
+        self.navigate_flagged(-1)
+
+    def navigate_flagged(self, delta):
         if self.mrc is None:
             return
-        if self.qc_target != self.quality_key() or not self.qc_flags:
-            if self.qc_win is None:
+        if not self.qc_ready():
+            if self.qc_assist.get():
+                self.status.set('QC not ready. Wait for analysis or use Refresh.')
+            elif self.qc_win is None:
                 self.open_quality()
                 self.status.set('Quality analysis opened; press N again when ready.')
             else:
                 self.status.set('Quality analysis not ready; press N again when complete.')
             return
         s = self.current
-        candidates = [i for i, names in enumerate(self.qc_flags) if names and s.state(i) == 'Keep']
+        candidates = self.qc_candidates()
         if not candidates:
-            self.status.set('No retained tilts flagged by the heuristic.')
+            self.status.set('No retained tilts flagged by the selected criterion.')
             return
-        i = next((i for i in candidates if i > s.index), candidates[0])
+        if delta > 0:
+            i = next((i for i in candidates if i > s.index), candidates[0])
+        else:
+            i = next((i for i in reversed(candidates) if i < s.index), candidates[-1])
         self.show(i)
         self.status.set('Flagged: ' + ', '.join(self.qc_flags[i]))
+        if self.qc_assist.get():
+            self.canvas.focus_set()
 
     def quality_key(self):
         s = self.current
@@ -2935,7 +3163,7 @@ class App:
             self.draw_quality_plot()
 
     def schedule_quality(self):
-        if self.qc_win is None:
+        if not self.qc_active():
             self.qc_flags, self.qc_target = (), None
             # Cached results can be browsed with N even after the analysis window closes.
             if self.qc_cache:
@@ -2946,32 +3174,36 @@ class App:
                     self.refresh_tilts()
             return
         self.cancel_quality()
+        self._qc_notice = 'QC queued...'
         if self.mrc is not None:
             self.refresh_tilts()
-        self.qc_tree.delete(*self.qc_tree.get_children())
+        if self.qc_win is not None:
+            self.qc_tree.delete(*self.qc_tree.get_children())
         key = self.quality_key()
         if key is None:
-            self.qc_title.set('No validated tilt series')
+            self.qc_notice('No validated tilt series')
             return
         self.qc_target = key
         # Revalidate XML signatures in the worker, even for an in-memory result.
-        self.qc_title.set(f'{self.current.path.stem} - analysis queued...')
+        self.qc_notice('QC queued...')
         self.qc_job = self.root.after(350, self.start_quality)
 
     def start_quality(self,cached_values=None):
         self.qc_job = None
         key = self.qc_target
-        if self.qc_win is None or key is None or key != self.quality_key():
+        if not self.qc_active() or key is None or key != self.quality_key():
             return
+        if self.qc_worker is None:
+            self.qc_worker = QualityWorker()
         path, sig, _, count, folder, movies, star_dir = key
         generation = self.qc_worker.request(path, sig, count, folder, movies, tuple(self.current.angles), star_dir,
                                             tuple(r.dose for r in self.current.mapping) if self.dose_aware.get() else (), self.qc_threshold, cached_values)
-        self.qc_title.set(f'{self.current.path.stem} - analysing {count} tilts in background...')
+        self.qc_notice(f'Analysing {count} tilts...')
         self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
 
     def poll_quality(self, generation, key):
         self.qc_poll = None
-        if self.qc_win is None or key != self.qc_target or key != self.quality_key():
+        if not self.qc_active() or key != self.qc_target or key != self.quality_key():
             return
         try:
             result_gen, values, error = self.qc_worker.results.get_nowait()
@@ -2981,7 +3213,7 @@ class App:
             self.qc_poll = self.root.after(100, lambda: self.poll_quality(generation, key))
             return
         if error:
-            self.qc_title.set(f'Quality analysis failed: {error}')
+            self.qc_notice(f'QC failed: {error}')
             return
         self.qc_cache[key] = values
         self.qc_cache.move_to_end(key)
@@ -2990,10 +3222,13 @@ class App:
         self.display_quality(values)
 
     def display_quality(self, result):
-        if self.qc_win is None or self.mrc is None:
+        if not self.qc_active() or self.mrc is None:
             return
         s = self.current
         values, self.qc_flags = result
+        if self.qc_win is None:
+            self.refresh_tilts()
+            return
         self.plot_values = values
         self.draw_quality_plot()
         self.qc_tree.delete(*self.qc_tree.get_children())
@@ -3016,6 +3251,15 @@ class App:
             self.show(int(sel[0]))
 
     def close_quality(self):
+        # The detail window and inline panel share a single worker. Closing the
+        # detail window must not disable explicitly enabled inline review.
+        if self.qc_assist.get():
+            if self.qc_win is not None:
+                self.plot_canvas = None
+                self.plot_values = None
+                self.qc_win.destroy()
+                self.qc_win = None
+            return
         key, flags = self.qc_target, self.qc_flags
         self.cancel_quality()
         if key is not None and key == self.quality_key() and flags:
@@ -3297,6 +3541,7 @@ class App:
         if self.session_writer is not None:
             self.session_writer.close()
         self.close_fft()
+        self.qc_assist.set(False)
         self.close_quality()
         if self.qc_worker is not None:
             self.qc_worker.close()
