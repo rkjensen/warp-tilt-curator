@@ -124,6 +124,52 @@ class QCAssistTests(unittest.TestCase):
         self.root.update()
         self.assertFalse(a.dirty())
 
+    def test_detail_table_follows_viewer_and_navigation_without_feedback(self):
+        a = self.app
+        # Synchronization also works when inline assist has never been enabled.
+        a.show(2)
+        a.open_quality()
+        self.assertTrue(self.wait(lambda: a.qc_ready() and a.qc_tree.exists('2')))
+        self.assertEqual(a.qc_tree.selection(), ('2',))
+        a.canvas.focus_force()
+        self.root.update()
+        with patch.object(a, 'show', wraps=a.show) as show:
+            a.step(1)
+            self.root.update()
+            self.assertEqual(a.qc_tree.selection(), ('3',))
+            self.assertEqual(a.qc_tree.focus(), '3')
+            self.assertEqual(show.call_count, 1)
+            self.assertIs(self.root.focus_get(), a.canvas)
+        a.next_flagged()
+        self.root.update()
+        self.assertEqual(a.current.index, 4)
+        self.assertEqual(a.qc_tree.selection(), ('4',))
+        a.qc_tree.selection_set('9')
+        self.root.update()
+        self.assertEqual(a.current.index, 9)
+        self.assertEqual(a.tilt_tree.selection(), ('9',))
+        a.qc_tree.configure(height=2)
+        a.qc_win.geometry('900x380')
+        self.root.update()
+        a.show(12)
+        self.root.update()
+        self.assertEqual(a.qc_tree.selection(), ('12',))
+        self.assertTrue(a.qc_tree.bbox('12'))
+        a.refresh_quality()
+        a.show(5)  # user navigates during background analysis
+        self.assertTrue(self.wait(lambda: a.qc_ready() and a.qc_tree.exists('5')))
+        self.assertEqual(a.qc_tree.selection(), ('5',))
+        a.step_series(1)
+        a.show(7)
+        self.assertTrue(self.wait(lambda: a.qc_ready() and a.qc_tree.exists('7')))
+        self.assertEqual(a.current.path.stem, 'TS_2')
+        self.assertEqual(a.qc_tree.selection(), ('7',))
+        self.assertFalse(a.dirty())
+        a.close_quality()
+        a.step(1)
+        self.assertEqual(a.current.index, 8)
+        self.assertIsNone(a.qc_worker)
+
     def test_dataset_filter_combines_with_existing_filters_and_can_be_cleared(self):
         a = self.app
         self.enable()
